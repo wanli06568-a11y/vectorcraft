@@ -74,9 +74,9 @@ fn measure(s: &Session, p: &Value, cmd: &str) -> Result<Measure> {
 }
 
 /// Param `key` of the Align commands, Shear, Unlock All, Show All, a warp's `orientation` and `text.setFormat`'s lists: one
-/// of `values`, or `None` when it is missing or null. Any other value is an error that lists `values`.
+/// of `values`, or `None` when it is missing. Any other value is an error that lists `values`.
 pub(crate) fn choice<'a>(p: &'a Value, cmd: &str, key: &str, values: &[&str]) -> Result<Option<&'a str>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     match v.as_str() {
         Some(s) if values.contains(&s) => Ok(Some(s)),
         _ => Err(bad(cmd, format!("`{key}` must be one of {}", values.join(", ")))),
@@ -89,12 +89,9 @@ fn direction<'a>(p: &'a Value, cmd: &str) -> Result<(Option<&'a str>, Option<&'a
 }
 
 /// `spacing` of `object.distribute` and `object.distributeSpacing`: a finite number, or `None`
-/// when it is missing or null. Any other value is an error.
+/// when it is missing. Any other value is an error.
 fn spacing(p: &Value, cmd: &str) -> Result<Option<f64>> {
-    p.get("spacing")
-        .filter(|v| !v.is_null())
-        .map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number")))
-        .transpose()
+    crate::cmd::given(p, "spacing").map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number"))).transpose()
 }
 
 /// `ids` with their bounds, measured by `m`.
@@ -137,11 +134,23 @@ fn align_to<'a>(s: &Session, p: &'a Value) -> Option<&'a str> {
     str_param(p, "to").or_else(|| s.doc().ok()?.selection.has_key().then_some("key"))
 }
 
+/// An error when `cmd` would line the objects up on the key guide (aligning to the key with one
+/// set) and that guide is angled: it gives no vertical or horizontal line to line them up on.
+fn check_key_guide(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    let st = s.doc()?;
+    let angled = st.selection.key_guide.and_then(|i| st.doc.ruler_guide(i)).is_some_and(|g| g.slant().is_some());
+    if angled && matches!(align_to(s, p), Some("key" | "auto")) {
+        return Err(bad(cmd, "the key guide is angled; make a vertical or horizontal guide the key"));
+    }
+    Ok(())
+}
+
 /// The key guide `object.align` lines the objects up on (aligning to the key with one set,
-/// [`vectorcraft_doc::Selection::key_guide`]): its position, and whether it is vertical.
+/// [`vectorcraft_doc::Selection::key_guide`]): its position, and whether it is vertical. An angled
+/// key guide gives none.
 fn key_guide(s: &Session, p: &Value) -> Option<(f64, bool)> {
     let st = s.doc().ok()?;
-    let g = st.doc.ruler_guide(st.selection.key_guide?)?;
+    let g = st.doc.ruler_guide(st.selection.key_guide?).filter(|g| g.slant().is_none())?;
     (align_to(s, p) == Some("key")).then_some((g.pos, g.vertical))
 }
 
@@ -162,7 +171,7 @@ fn align_reference(s: &Session, p: &Value, ids: &[NodeId], m: Measure, own: Opti
 /// Bounds of the selected ruler guides (each guide is a zero-thickness line), for Align to
 /// Selection when no objects are selected.
 fn selected_guides_bounds(st: &crate::DocState) -> Option<Rect> {
-    st.selection.guides.iter().filter_map(|&i| st.doc.ruler_guide(i)).fold(None, |acc: Option<Rect>, g| {
+    st.selection.guides.iter().filter_map(|&i| st.doc.ruler_guide(i).filter(|g| g.slant().is_none())).fold(None, |acc: Option<Rect>, g| {
         let r = if g.vertical { Rect::new(g.pos, 0.0, g.pos, 0.0) } else { Rect::new(0.0, g.pos, 0.0, g.pos) };
         Some(acc.map(|a| a.union(r)).unwrap_or(r))
     })
@@ -224,6 +233,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     if h.is_none() && v.is_none() {
         return Err(bad("object.align", "give horizontal or vertical"));
     }
+    check_key_guide(s, p, "object.align")?;
     // Resolve only the explicit automatic target at this step, without changing the caller's
     // parameters or selection. The existing reference/anchor/guide paths receive a concrete target.
     let automatic_params = if to == Some("auto") {
@@ -308,7 +318,7 @@ fn guide_moves(s: &Session, p: &Value, r: Rect, h: Option<&str>, v: Option<&str>
         .guides
         .iter()
         .filter(|&&i| !skip_key || Some(i) != st.selection.key_guide)
-        .filter_map(|&i| Some((i, at(st.doc.ruler_guide(i)?.vertical)?)))
+        .filter_map(|&i| Some((i, at(st.doc.ruler_guide(i).filter(|g| g.slant().is_none())?.vertical)?)))
         .collect())
 }
 
@@ -433,7 +443,7 @@ fn spaced_items(s: &Session, ids: &[NodeId], m: Measure, horiz: bool) -> Result<
     let st = s.doc()?;
     let objects = items_bounds(&st.doc, ids, m).into_iter().map(|(id, r)| (Spaced::Object(id), r));
     let guides = st.selection.guides.iter().filter_map(|&i| {
-        let g = st.doc.ruler_guide(i).filter(|g| g.vertical == horiz)?;
+        let g = st.doc.ruler_guide(i).filter(|g| g.vertical == horiz && g.slant().is_none())?;
         Some((Spaced::Guide(i), Rect::new(g.pos, g.pos, g.pos, g.pos)))
     });
     Ok(objects.chain(guides).collect())
@@ -615,6 +625,9 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
         let fixed = anchors_key(s, p, spacing, m, |r| (key(r, horiz), 0.0))?;
         return distribute_anchors(s, "Distribute", horiz, spacing.filter(|_| fixed.is_some()), fixed);
     }
+    if spacing.is_some() {
+        check_key_guide(s, p, "object.distribute")?;
+    }
     // The selected guides across the axis are spaced with the objects (#1597). A guide has no
     // size, so its left edge, center and right edge are all its line.
     let mut items = spaced_items(s, &ids, m, horiz)?;
@@ -668,6 +681,9 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.doc()?.selection.anchors.is_empty() {
         let key = anchors_key(s, p, spacing, m, |r| if horiz { (r.x0, r.width()) } else { (r.y0, r.height()) })?;
         return distribute_anchors(s, "Distribute Spacing", horiz, spacing, key);
+    }
+    if spacing.is_some() {
+        check_key_guide(s, p, "object.distributeSpacing")?;
     }
     // The selected guides across the axis are spaced with the objects, as items with no size (#1597).
     let mut items = spaced_items(s, &ids, m, horiz)?;

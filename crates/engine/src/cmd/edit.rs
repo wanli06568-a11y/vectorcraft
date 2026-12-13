@@ -828,8 +828,11 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let menu = s.menu.clone();
     let marks = s.gradient_marks();
     let paint = s.paint.clone();
+    let appearance_item = s.active_appearance_item.clone();
     let st = s.doc_mut()?;
     let e = st.history.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+    s.history_steps += 1;
+    let st = s.doc_mut()?;
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((_, after)) = &e.color_mode_paints { marks.matching_defaults(&paint, after) } else { marks };
     let label = e.label.clone();
@@ -844,6 +847,10 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
     turned.named = e.named;
     turned.effect = e.effect;
+    let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
+    turned.appearance_item_changed = e.appearance_item_changed;
+    turned.appearance_item_remaps = e.appearance_item_remaps;
+    turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
@@ -861,13 +868,17 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    let restore_gradient_row = restored_item.is_none();
+    if let Some(item) = restored_item {
+        s.restore_appearance_item(item);
+    }
     let paint_restored = paints.is_some();
     if let Some((before, _)) = paints {
         s.paint = before;
     }
     if let Some(marks) = restored {
         let after = s.paint.clone();
-        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)));
+        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     Ok(json!({ "undone": label }))
 }
@@ -877,8 +888,11 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let menu = s.menu.clone();
     let marks = s.gradient_marks();
     let paint = s.paint.clone();
+    let appearance_item = s.active_appearance_item.clone();
     let st = s.doc_mut()?;
     let e = st.history.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+    s.history_steps += 1;
+    let st = s.doc_mut()?;
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
@@ -893,6 +907,10 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
     turned.named = e.named;
     turned.effect = e.effect;
+    let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
+    turned.appearance_item_changed = e.appearance_item_changed;
+    turned.appearance_item_remaps = e.appearance_item_remaps;
+    turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
@@ -909,13 +927,17 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    let restore_gradient_row = restored_item.is_none();
+    if let Some(item) = restored_item {
+        s.restore_appearance_item(item);
+    }
     let paint_restored = paints.is_some();
     if let Some((_, after)) = paints {
         s.paint = after;
     }
     if let Some(marks) = restored {
         let after = s.paint.clone();
-        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)));
+        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     Ok(json!({ "redone": label }))
 }
@@ -1226,12 +1248,13 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     if clip.nodes.is_empty()
         && let Some(g) = st.selection.guides.first().and_then(|i| st.doc.ruler_guide(*i))
     {
-        let board = g.artboard.and_then(|id| st.doc.artboards.iter().find(|a| a.id == id)).or_else(|| {
-            st.doc
-                .artboards
-                .iter()
-                .find(|a| if g.vertical { (a.rect.x0..=a.rect.x1).contains(&g.pos) } else { (a.rect.y0..=a.rect.y1).contains(&g.pos) })
-        });
+        // A guide crosses an artboard when the artboard's corners are not all on one side of it.
+        let crosses = |r: craft_geom::Rect| {
+            let offsets = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)].map(|(x, y)| g.offset(Point::new(x, y)));
+            offsets.iter().any(|o| *o <= 0.0) && offsets.iter().any(|o| *o >= 0.0)
+        };
+        let board =
+            g.artboard.and_then(|id| st.doc.artboards.iter().find(|a| a.id == id)).or_else(|| st.doc.artboards.iter().find(|a| crosses(a.rect)));
         clip.source_artboard = board.map(|a| a.rect);
     }
     if let Some(value) = p.get("artboard") {
@@ -1865,7 +1888,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         for xf in &guide_placements {
             let dv = xf.translation();
             for g in &clip.guides {
-                let pos = g.pos + if g.vertical { dv.x } else { dv.y };
+                let pos = g.moved(dv).pos;
                 if pos.is_finite() {
                     sel.guides.push(d.add_ruler_guide(&vectorcraft_doc::Guide { pos, layer: guide_layer, ..g.clone() }));
                 }
