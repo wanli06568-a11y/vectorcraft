@@ -170,6 +170,9 @@ pub struct Prefs {
     /// Off (the default), a selection tool click inside a closed path with no fill starts a
     /// marquee; on, it selects the path when no other object is hit there (#9175).
     pub select_inside_unfilled_shapes: bool,
+    /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
+    /// default); off, the selection from before stays.
+    pub select_newly_drawn_objects: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -254,10 +257,15 @@ pub struct Prefs {
     pub transform_tools_guides: bool,
     pub construction_guides: bool,
     pub construction_angles: String,
+    /// Angle Ticks for Type on a Path: with Smart Guides on, dragging a bracket of type on a
+    /// circle or an ellipse shows angle ticks around it and snaps the bracket to them. Off by
+    /// default.
+    pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
     pub spacing_guides: bool,
     pub distance_guides: bool,
+    pub rotation_angle_ticks: bool,
     pub snap_to_last_location: bool,
     pub force_snap_to_grid: bool,
     pub snapping_tolerance: f64,
@@ -277,6 +285,7 @@ pub struct Prefs {
     pub fonts_folder: String,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
     /// keep their own budgets.
@@ -728,6 +737,7 @@ impl Default for Prefs {
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
+            select_newly_drawn_objects: true,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
@@ -783,10 +793,12 @@ impl Default for Prefs {
             transform_tools_guides: true,
             construction_guides: true,
             construction_angles: s(vectorcraft_tools::guides::DEFAULT_CONSTRUCTION_ANGLES),
+            type_path_angle_ticks: false,
             anchor_path_labels: true,
             measurement_labels: true,
             spacing_guides: true,
             distance_guides: true,
+            rotation_angle_ticks: false,
             snap_to_last_location: false,
             force_snap_to_grid: true,
             snapping_tolerance: 4.0,
@@ -798,6 +810,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             plugins_folder: String::new(),
+            show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
             scratch_secondary: s("None"),
