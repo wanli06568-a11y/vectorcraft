@@ -9,6 +9,7 @@ use serde_json::Value;
 use vectorcraft_doc::NodeId;
 
 use super::{canvas, render_worker};
+use crate::menus::model::InputPass;
 
 /// What the active tool last heard of the pointer resting or moving over the canvas.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -95,9 +96,8 @@ pub struct CanvasCache {
     /// The shown web frame can still be patched outside this enclosure in its own raster pixels.
     /// Present only when all frame-size-dependent output has a known bound.
     pub view_sized_bounds: Option<craft_geom::Rect>,
-    /// Draws patches of a web frame and samples artwork for Color Picker. The whole-frame
-    /// renderer keeps its raster and derived-art state across both operations.
-    pub patch_renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Scratch rendering for web patches and Color Picker, and the last UI patch's cost.
+    pub(crate) patch_renderer: Option<PatchCache>,
     /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
@@ -222,12 +222,16 @@ pub struct CanvasCache {
     /// The open document uid and selection when a selection tool's press landed: its release makes the artboard of a
     /// new selection in that same document the active one (`tool_adapter::released_with`, #10842).
     pub press_selection: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
-    /// The input time of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
-    /// the menus' state key leaves such a press out (`menus::model::last_press`).
-    pub pressed_at: Option<f64>,
-    /// The input time of the last pass in which the canvas or nothing had the focus, so that the canvas or the app's
+    /// The identity of the last pass whose pointer button events all landed on a canvas, with no other layer over it:
+    /// the menus' state key leaves such a release out, unless its press came away from the canvas or the tool edits
+    /// text (`menus::model::last_press`).
+    pub(crate) pressed_at: Option<InputPass>,
+    /// The identity and button mask of the last pass with presses on an unobstructed canvas. The menus use the mask
+    /// to track presses away from the canvas and count canvas presses during text editing (`menus::model::last_press`).
+    pub(crate) pointer_presses_at: Option<(InputPass, u8)>,
+    /// The identity of the last pass in which the canvas or nothing had the focus, so that the canvas or the app's
     /// shortcuts took its keys: the menus' state key leaves those keys out (`menus::model::last_press`).
-    pub keys_at: Option<f64>,
+    pub(crate) keys_at: Option<InputPass>,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
     /// next reading; `None` before the first pass.
     pub host_caps_lock: Option<bool>,
@@ -235,6 +239,10 @@ pub struct CanvasCache {
     /// are drawn from: the tools take the handles at the same size (`VectorcraftApp::view_info`). `None` before the
     /// first pass.
     pub theme_handle_side: Option<f32>,
+    /// The widths of the strips the scroll bars take along the canvas's right and bottom edges at the last canvas
+    /// pass (zero in the screen modes without scroll bars), which the tools' screen frame carries
+    /// (`VectorcraftApp::screen_frame`).
+    pub scroll_bar_strips: (f32, f32),
     /// A press on the canvas committed a panel field's running preview before the tool took the press, as the field's
     /// commit came first in production: the field's own commit later in the pass has nothing left to run.
     pub committed_preview: bool,
@@ -318,6 +326,15 @@ pub struct CanvasCache {
     pub map_surfaces: Option<MapSurfacesCache>,
     /// The command palette's built rows, for the palette's build key.
     pub(crate) palette: Option<(crate::palette::BuildKey, Arc<crate::palette::Built>)>,
+}
+
+#[derive(Default)]
+pub(crate) struct PatchCache {
+    /// Allocated on demand so timing a patch does not create a renderer.
+    pub renderer: Option<Box<vectorcraft_render::Renderer>>,
+    /// Milliseconds spent measuring and drawing the last patch over the worker's frame.
+    /// Zero after its cooldown is consumed; `None` before the first attempt in this cache.
+    pub last_ms: Option<f64>,
 }
 
 /// Document UID, revision, bounds measure, and the stroke trimming key for preview bounds.

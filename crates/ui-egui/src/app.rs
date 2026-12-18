@@ -190,9 +190,11 @@ impl VectorcraftApp {
                 escaped_press: false,
                 press_selection: None,
                 pressed_at: None,
+                pointer_presses_at: None,
                 keys_at: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
+                scroll_bar_strips: (0.0, 0.0),
                 committed_preview: false,
                 value_keys: vec![],
                 value_said: None,
@@ -690,6 +692,9 @@ impl VectorcraftApp {
         }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);
+        // A change to the document the Home screen covers, made by work that finished this frame or outside a command
+        // (a synchronous place, a background job), shows the document before the frame is drawn.
+        crate::menus::reveal_covered_changes(self);
         crate::scripts_menu::poll(self, ctx);
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An
@@ -814,6 +819,8 @@ impl VectorcraftApp {
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
                 app.canvas.panes.drops = floats.then(Vec::new);
+                // Tiled panes and a floating document do not draw through `canvas::show`.
+                canvas::end_released_trace_hold(app, ui.ctx());
                 if !canvas::tiled_area(app, ui) {
                     if floats {
                         let rect = ui.available_rect_before_wrap();
@@ -905,10 +912,10 @@ impl VectorcraftApp {
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
-            .title_bar_if(true, |_| None, chrome::app_bar)
+            .title_bar_if(true, |app| chrome::title_version(app, &ctx), chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
-                |_| None,
+                |app| chrome::control_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::control_bar(app, ui);
                 },
@@ -916,14 +923,14 @@ impl VectorcraftApp {
             .options_place(Bind::bound(&mut control_bar_place))
             .status(
                 self.ui.status_bar,
-                |_| None,
+                |app| chrome::status_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::status_bar(app, ui);
                 },
             )
             .bottom(
                 Slot::new(chrome::HINT_SLOT).visible(self.ui.help_bar),
-                |_| None,
+                |app| chrome::hint_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
                     chrome::hint_bar(app, ui);
                 },
@@ -973,6 +980,9 @@ impl VectorcraftApp {
         for t in self.session.take_toasts() {
             toast::post(&ctx, &WindowKey::main(), Toast::new(t.message).tone(tone(t.level)).timeout(Some(t.seconds as f32)));
         }
+        // The menus classify this pass's clicks and keys now, after the canvas marked its own: a rerun's pass gets no
+        // events, so a release read only after the frame would be lost.
+        menus::model::last_press(self, &ctx);
         menus::native::sync(self, &ctx);
         // A palette event whose start failed tries again after this pass's input.
         crate::script_palettes::clear_failed_start(self, &ctx);
@@ -1022,7 +1032,7 @@ pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n
 /// The root values the preferences give every frame: the theme, the interface scale (UI Scaling
 /// over the display's `native_ppp`), Show Tool Tips, the zoom stops (100% at `print` screen points
 /// to an inch, [`crate::state::print_ppi`]) and which drags scrub a value (Scrub Numeric Fields: the
-/// side label only, or nothing).
+/// side label only, or nothing) and the decimals of an ink percent (Show CMYK and Gray Percents as Whole Numbers).
 pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print: Option<f64>) -> RootEnv {
     let (theme, mode, accent) = theme::root_theme(prefs);
     let scaling = applied_ui_scaling(prefs.ui_scaling);
@@ -1044,8 +1054,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
     root.values.set(RulerStrip::Slim);
     // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for
-    // an ink percent: the Color panel's, the Color Picker's CMYK fields and the gradient stop pop-up's.
-    root.values.set(InkDecimals::Hundredths);
+    // an ink percent: the Color panel's, the Color Picker's CMYK fields and the gradient stop pop-up's. With Show CMYK
+    // and Gray Percents as Whole Numbers on, they show and take whole percents ("75").
+    root.values.set(if prefs.whole_ink_percents { InkDecimals::Whole } else { InkDecimals::Hundredths });
     // Push buttons that ask for no look are filled tiles with no edge at rest, as production's were.
     root.values.set(PushButtonLook::Filled);
     // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight: the

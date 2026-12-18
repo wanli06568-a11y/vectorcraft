@@ -56,6 +56,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Alt pressed alone gives the menu bar the keyboard, and Alt with a letter opens a menu; off, F10 and clicks still do, and Alt shortcuts still run.",
     ),
     ("scrubNumericFields", "Dragging sideways on a numeric field's label changes the field's value."),
+    (
+        "wholeInkPercents",
+        "CMYK and Gray percent fields show and take whole numbers, and a color the Color panel's CMYK sliders convert to CMYK (such as a spectrum pick or a hex value) stores whole percents. When off, they show up to two decimals.",
+    ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
@@ -64,6 +68,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "easeArcEnds",
         "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
+    ),
+    (
+        "paintbrushClickDrawsDot",
+        "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
     (
         "holdToolKeys",
@@ -383,7 +391,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "renderThreads",
-        "How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one fewer than the cores VectorCraft may use, at most 8, and with 0, none. The web version always uses none.",
+        "How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one for each processor thread VectorCraft may use, at most 64 (none when it may use only one), and with 0, none. The web version always uses none.",
     ),
     (
         "linuxDisplayServer",

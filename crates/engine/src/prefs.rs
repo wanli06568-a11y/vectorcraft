@@ -72,6 +72,10 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
+    /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
+    /// the click draws nothing.
+    pub paintbrush_click_draws_dot: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -138,6 +142,11 @@ pub struct Prefs {
     pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
+    /// General › Show CMYK and Gray Percents as Whole Numbers (off by default; #12438). On, the CMYK and Gray percent
+    /// fields show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK (such as a
+    /// spectrum pick or a hex value) stores whole percents. Off, they show and take up to two decimals. Colors already
+    /// in the document keep their values.
+    pub whole_ink_percents: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
@@ -695,6 +704,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            paintbrush_click_draws_dot: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -725,6 +735,7 @@ impl Default for Prefs {
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
+            whole_ink_percents: false,
             trackpad_rotate_view: true,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
