@@ -25,6 +25,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("antiAliasedArtwork", "Smooths the edges of artwork on the canvas."),
     ("showContourGradient", "Offers a gradient type that follows the outline of the painted shape."),
     (
+        "radialRepeatCenterHandle",
+        "Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.",
+    ),
+    (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
     ),
@@ -34,6 +38,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
+    (
+        "alignOutsideEdges",
+        "Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.",
+    ),
     (
         "displayPrintSize",
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
@@ -47,8 +55,16 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("scaleCorners", "Live corner radii scale with the art, unless the scale chooses otherwise."),
     ("scaleStrokes", "Stroke weights, dashes and effect distances scale with the art, unless the scale chooses otherwise."),
     (
+        "scaleSymbolArtStrokes",
+        "With Scale Strokes & Effects on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance only. When off, they keep their weight.",
+    ),
+    (
         "trimInnerStrokeLobes",
         "Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.",
+    ),
+    (
+        "transformAgainFollowsHistory",
+        "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
     ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
@@ -130,6 +146,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "showEastAsianOptions",
         "Shows the options for Japanese and other East Asian type in the Character, Paragraph, OpenType and Glyphs panels, and Type › Composite Fonts.",
+    ),
+    (
+        "warichuPreview",
+        "Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.",
     ),
     (
         "showIndicOptions",
@@ -295,6 +315,11 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),
     (
+        "drawingSpacingGuides",
+        "Matches nearby gaps when dragging page-aligned rectangles and ellipses from a corner. Requires Smart Guides and Spacing Guides. \
+         Pauses with Shift, Alt, Space or perspective.",
+    ),
+    (
         "distanceGuides",
         "With something selected, holding Alt/Option over another object or an artboard shows the distances between it and the selection.",
     ),
@@ -348,6 +373,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
+    (
+        "toolStripsInRow",
+        "A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.",
+    ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
     (
         "openDocumentsAsTabs",
@@ -416,6 +445,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
+    ),
+    (
+        "exportSelectionPerObject",
+        "File › Export Selection collects one asset per selected object; an object inside another selected object is part of that object's asset. When off, it collects the selection as one asset.",
     ),
     (
         "autosaveRecovery",

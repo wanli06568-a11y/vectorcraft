@@ -83,8 +83,14 @@ pub(super) fn expand_shape(s: &mut Session, _: &Value) -> Result<Value> {
     }
     s.edit("Expand Shape", |d, _| {
         for id in &ids {
-            if let Some(NodeKind::Path { live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) {
+            let Some(n) = d.node_mut(*id) else { continue };
+            if let NodeKind::Path { live: live @ Some(_), .. } = &mut n.kind {
                 *live = None;
+                // The shape settings stored beside a live shape describe it, not the plain path.
+                let key = vectorcraft_tools::addons::box3d::KEY;
+                if n.extras().attrs.as_deref().is_some_and(|a| a.data.iter().any(|(k, _)| k == key)) {
+                    n.edit_attrs(|a| a.data.retain(|(k, _)| k != key));
+                }
             }
         }
         Ok(())
@@ -215,7 +221,17 @@ fn carry(old: &LiveShape, new: &LiveShape) -> Option<Affine> {
 pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(
         p,
-        &["constrainPie", "invertPie", "makeSidesEqual", "rectanglesOnly", "recoverRoundedCorners", "relativeRadii", "strokes", "patterns"],
+        &[
+            "constrainPie",
+            "invertPie",
+            "makeSidesEqual",
+            "rectanglesOnly",
+            "recoverRoundedCorners",
+            "relativeRadii",
+            "strokes",
+            "symbolArtStrokes",
+            "patterns",
+        ],
         "object.setLiveShape",
     )?;
     check_numbers(p, &["radius", "sides", "points", "ratio"], "object.setLiveShape")?;
@@ -414,9 +430,25 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let Some(c) = LiveCorners::new(path, live) else { return true };
         let picked = corners_of(*id).unwrap_or_else(|| c.picked(st.selection.anchors.get(id)));
-        // Setting a radius folds a scale left in a rectangle's transform into its size, which
-        // changes it. A kind the corners already have leaves the rectangle as it is.
-        (radius.is_none() || live.is_none_or(|l| l.folded() == *l))
+        // Setting a radius folds a legacy scale into the rectangle's size. It also recuts
+        // legacy sheared arcs if the stored outline differs from today's circular corners.
+        let needs_recut = |l: &LiveShape| {
+            if l.sheared_rectangle_outline().is_none() || !c.is_cut() {
+                return false;
+            }
+            let regenerated = l.to_path();
+            // A move can introduce rounding differences in the stored outline.
+            path.subpaths.len() != regenerated.subpaths.len()
+                || path.subpaths.iter().zip(&regenerated.subpaths).any(|(a, b)| {
+                    a.closed != b.closed
+                        || a.anchors.len() != b.anchors.len()
+                        || a.anchors
+                            .iter()
+                            .zip(&b.anchors)
+                            .any(|(a, b)| a.p.distance(b.p) > 1e-9 || a.h_in.distance(b.h_in) > 1e-9 || a.h_out.distance(b.h_out) > 1e-9)
+                })
+        };
+        (radius.is_none() || live.is_none_or(|l| l.folded() == *l && !needs_recut(l)))
             && picked.iter().all(|k| {
                 *k < c.base.anchor_count()
                     // A radius stored in document units can be larger than it draws; a relative
@@ -510,14 +542,17 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // A shape that moves, turns or scales takes the rest of the object along as a transform does:
-    // Scale Strokes & Effects and Transform Patterns come from `strokes` and `patterns` or the
-    // preferences, and are noted in the journal so a replay does the same. Corner radii in the rest
-    // of the object keep their size, as the shape's own do; Scale Corners does not apply.
+    // Scale Strokes & Effects, scaling symbol art strokes and Transform Patterns take their
+    // options as a transform does, with the chosen values recorded for replay. Corner radii in
+    // the rest of the object keep their size, as the shape's own do.
     let carried: Vec<NodeId> = reshaped.iter().filter(|(_, (old, new))| carry(old, new).is_some()).map(|(id, _)| *id).collect();
     let scales = reshaped.values().any(|(old, new)| carry(old, new).is_some_and(|xf| Scaling::factor(xf).is_some()));
     let base = if scales {
         let sc = scaling_options(s, p);
         s.note_journal("strokes", serde_json::json!(sc.strokes));
+        if sc.strokes {
+            s.note_journal("symbolArtStrokes", serde_json::json!(sc.symbol_art_strokes));
+        }
         sc
     } else {
         Scaling::default()

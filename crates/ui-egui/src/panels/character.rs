@@ -428,13 +428,50 @@ pub(crate) fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64
 /// Apply a settings dialog to its opening text only. Compare before keeping typing so a
 /// refused confirmation on different text does not commit that text's in-progress edit.
 pub(crate) fn run_format_at_target(app: &mut VectorcraftApp, p: Value, target: &FormatTarget) -> Result<Value, String> {
-    let check = |current: FormatTarget| {
-        if &current != target { Err(tl!("The selected text changed. Restore the selection to continue.").to_owned()) } else { Ok(()) }
-    };
-    check(format_target(app, text_editing(app)))?;
+    check_format_target(app, target)?;
     let editing = text_editing_kept(app)?;
-    check(format_target(app, editing))?;
+    same_format_target(format_target(app, editing), target)?;
     run_format_after_typing(app, p, editing)
+}
+
+/// Refuses when the text the panels act on now is not `target`, the text a settings dialog opened on.
+pub(crate) fn check_format_target(app: &VectorcraftApp, target: &FormatTarget) -> Result<(), String> {
+    same_format_target(format_target(app, text_editing(app)), target)
+}
+
+fn same_format_target(current: FormatTarget, target: &FormatTarget) -> Result<(), String> {
+    if &current != target { Err(tl!("The selected text changed. Restore the selection to continue.").to_owned()) } else { Ok(()) }
+}
+
+/// The command and parameters that set the character attributes `p` on `target`, as
+/// [`run_format_after_typing`] sends them for the same text: `text.setFormat` on the selected
+/// stories, else `text.setRangeStyle` on every frame of the story or on the range the Type tool
+/// selects (all of the text at a caret). A settings dialog previews and keeps them with
+/// [`crate::dialogs::preview::LivePreview`].
+pub(crate) fn format_command(target: &FormatTarget, mut p: Value) -> (&'static str, Value) {
+    match target {
+        FormatTarget::Objects(ids, part) => {
+            if part.is_none() && !ids.is_empty() {
+                p["ids"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+            }
+            ("text.setFormat", p)
+        }
+        FormatTarget::Story(frames) => {
+            if let Some(first) = frames.first() {
+                p["id"] = json!(first.0);
+                p["story"] = json!(true);
+            }
+            ("text.setRangeStyle", p)
+        }
+        FormatTarget::Range(id, a, b) => {
+            p["id"] = json!(id.0);
+            if b > a {
+                p["start"] = json!(a);
+                p["end"] = json!(b);
+            }
+            ("text.setRangeStyle", p)
+        }
+    }
 }
 
 /// The Tate-chu-yoko Settings Up/Down and Left/Right the characters the panels act on share, in
@@ -1239,10 +1276,20 @@ pub(crate) fn text_key(app: &mut VectorcraftApp, k: ToolKey, m: Mods) {
     }
 }
 
-pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) {
+/// Pastes `s`, or with `None` the clipboard's text, into the type being edited. While another app holds the clipboard
+/// open, pastes nothing and returns the message the status bar shows.
+pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) -> Result<(), String> {
     let s = match s {
         Some(text) => text,
-        None if app.clipboard.readable_any_time() => app.written_clipboard_text().unwrap_or_default(),
+        None if app.clipboard.readable_any_time() => {
+            let text = app.field_paste_text();
+            let busy = text.is_err();
+            let text = app.text_or_paste_error(text);
+            if busy {
+                return Err(app.ui.status.clone());
+            }
+            text.unwrap_or_default()
+        }
         // The native menu can't read the system clipboard.
         None => app.session.clipboard.text().unwrap_or_default(),
     };
@@ -1262,6 +1309,7 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
         // Only this paste takes the copied formatting: typing the same text does not.
         app.session.set_tool_option("copy", &json!([]));
     }
+    Ok(())
 }
 
 /// Edit-menu commands while the Type tool edits text act on the text (Cut/Copy/Paste/Clear;
@@ -1279,8 +1327,11 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
                 text_key(app, ToolKey::Delete, Mods::default());
             }
         }
-        "edit.paste" => text_paste(app, None, false),
-        "edit.pasteWithoutFormatting" => text_paste(app, None, true),
+        "edit.paste" | "edit.pasteWithoutFormatting" => {
+            if let Err(e) = text_paste(app, None, id == "edit.pasteWithoutFormatting") {
+                return Some(Err(e));
+            }
+        }
         "edit.clear" => text_key(app, ToolKey::Delete, Mods::default()),
         _ => return None,
     }
@@ -1653,6 +1704,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     let mut source = FontPickerSource::new(catalog)
         .settings(Bind::bound(&mut hold.settings))
         .filters(Bind::bound(&mut hold.filters))
+        .properties(true)
         .sets(&sets)
         .scripts(&FontScript::ALL)
         .filter_layout(FilterLayout::Toolbar);
