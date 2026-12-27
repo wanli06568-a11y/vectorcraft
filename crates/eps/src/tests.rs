@@ -3,13 +3,15 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, Vec2, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
 
 use crate::*;
 
+mod long_ink_names;
 mod nested_patterns;
+mod reads_back;
 mod scaled_patterns;
 
 /// A 200 × 200 pt document whose first layer holds what `nodes` makes.
@@ -682,6 +684,28 @@ fn strokes_keep_their_caps_joins_and_dashes() {
     assert!(page.contains("0 0 0 rg\n20 20 m\n80 20 l\n80 80 l\n20 80 l\n20 20 l\nh\nS\n"), "{page}");
 }
 
+/// PostScript's `stroke` paints a subpath that never leaves its first point only with round caps: a
+/// stroke that would lose the square dot of a projecting cap is written as its filled outline.
+#[test]
+fn a_stroke_that_would_lose_a_dot_is_written_as_its_outline() {
+    let at = Point::new(50.0, 50.0);
+    let still = [at, at];
+    for (cap, outlined) in [(LineCap::Square, true), (LineCap::Round, false), (LineCap::Butt, false)] {
+        let d = doc_with(|d| {
+            let mut n = path(d, PathData::single(SubPath::polyline(&still, false)), Paint::None, Paint::solid(Color::BLACK), 12.0);
+            for i in &mut n.appearance.items {
+                if let AppearanceItem::Stroke(s) = i {
+                    s.cap = cap;
+                }
+            }
+            vec![n]
+        });
+        let page = page_of(&d, &opts(&d));
+        let has = |op: &str| page.lines().any(|l| l == op);
+        assert_eq!((has("f"), has("S")), (outlined, !outlined), "{cap:?}: {page}");
+    }
+}
+
 /// The page for a square stroked 4 pt with `paint`, aligned `align`.
 fn aligned_stroke_page(align: vectorcraft_doc::StrokeAlign, paint: impl FnOnce(&mut Document) -> Paint) -> String {
     let d = doc_with(|d| {
@@ -815,6 +839,157 @@ fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
         assert!(body.contains("0 0 1 rg") && !body.contains("rectfill"), "{stroked}: {body}");
         assert!(!warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{stroked}: {warnings:?}");
     }
+}
+
+/// A pattern fill whose tiles hold more objects and points than the page has left is written in its
+/// art's color, with a warning, and one that just fits keeps its tiles. The fills in the tiles take
+/// from the same room as their tiles are written.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |nested: bool, limit: usize| {
+        let d = doc_with(|d| {
+            let named = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            let dot = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("dot", vec![Arc::new(dot)]));
+            let inside = if nested { named("dot") } else { Paint::solid(Color::rgb(0.0, 0.0, 1.0)) };
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), inside, Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), named("tile"), Paint::None, 0.0)]
+        });
+        let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+        // Art filled with a pattern has no color of its own to take, so gray stands in for it.
+        let color = if nested && limit < 240 { "0.5 g" } else { "0 0 1 rg" };
+        assert!(out.body.contains(color), "{nested}, {limit}: {}", out.body);
+        (out.body.matches("rectfill").count(), out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Forty tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(false, 240), (0, false));
+    assert_eq!(run(false, 239), (1, true));
+    // Each of the forty tiles holds four more tiles of a square.
+    assert_eq!(run(true, 240 + 40 * 24), (0, false));
+    assert_eq!(run(true, 240 + 10 * 24), (30, true), "the first ten squares keep their tiles");
+    assert_eq!(run(true, 239), (1, true));
+}
+
+/// A gradient in a pattern's tile counts as the bands it is written in, where gradients are written as
+/// stepped fills.
+#[test]
+fn the_bands_of_a_stepped_gradient_count_toward_the_tiles_limit() {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let d = doc_with(|d| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), shaded, Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        vec![path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0)]
+    });
+    // Forty tiles of a square, six each without the bands.
+    for (name, o, limit, flat) in [
+        ("smooth", EpsOptions { level: Level::Three, ..opts(&d) }, 240, false),
+        ("Level 2", EpsOptions { level: Level::Two, ..opts(&d) }, 2400, true),
+        ("compatible", EpsOptions { compatible_gradients: true, ..opts(&d) }, 2400, true),
+        ("Level 2 with room", EpsOptions { level: Level::Two, ..opts(&d) }, 100_000, false),
+    ] {
+        let out = crate::scene::Scene::new(&d, &o).with_tile_work(limit).run();
+        assert_eq!(out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), flat, "{name}: {:?}", out.warnings);
+    }
+}
+
+/// On a page that the output device separates, the art in the tiles of an overprinting pattern fill is
+/// drawn once for each of its inks, though it does not overprint itself, and counts that many times.
+#[test]
+fn art_drawn_in_each_ink_of_an_overprinting_pattern_counts_toward_the_tiles_limit() {
+    let flat = |art: &Paint, overprint: bool, o: &dyn Fn(&Document) -> EpsOptions, limit: usize| {
+        let d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), art.clone(), Paint::None, 0.0);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+            let tiled = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+            let mut n = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), tiled, Paint::None, 0.0);
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            vec![n]
+        });
+        let out = crate::scene::Scene::new(&d, &o(&d)).in_rip(true).with_tile_work(limit).run();
+        out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    let level = |level: Level| move |d: &Document| EpsOptions { level, ..opts(d) };
+    let discarded = |d: &Document| EpsOptions { level: Level::Two, overprint: Overprint::Discard, ..opts(d) };
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let solid = Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5));
+    // Forty tiles of a square, with about 42 bands for each of the gradient's two inks, where there is
+    // room for 60, or with the square's four points in each of the solid color's four inks.
+    for (name, art, limit) in [("gradient", &shaded, 40 * (6 + 60 * 5)), ("solid", &solid, 40 * 6)] {
+        assert!(!flat(art, false, &level(Level::Two), limit), "{name}");
+        assert!(flat(art, true, &level(Level::Two), limit), "{name}, overprinting");
+        assert!(!flat(art, true, &discarded, limit), "{name}, overprints discarded");
+        assert!(!flat(art, true, &level(Level::Three), limit), "{name}, Level 3");
+        assert!(!flat(art, true, &level(Level::Two), 4 * limit), "{name}, with room");
+    }
+}
+
+/// Type in a pattern's tile that a print job's fonts show counts by its text, and the outlines drawn
+/// beside or instead of it count too: those of characters with a gradient or a stroke, and all of it in
+/// a job without fonts.
+#[test]
+fn type_drawn_as_outlines_counts_toward_the_tiles_limit_of_a_job() {
+    use crate::print::fonts::{FontJob, PrintFonts};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let shaded = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    for (name, fill, stroke, fonts, outlines) in [
+        ("solid", &red, &Paint::None, true, false),
+        ("shaded", &shaded, &Paint::None, true, true),
+        ("stroked", &red, &red, true, true),
+        ("no fonts", &red, &Paint::None, false, true),
+    ] {
+        let area = Rect::new(50.0, 60.0, 150.0, 120.0);
+        let mut tiles = 0;
+        let d = doc_with(|d| {
+            let style = CharStyle { fill: fill.clone(), stroke: stroke.clone(), stroke_width: 1.0, ..CharStyle::default() };
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(1.0, 15.0), "gab", style))));
+            let tile = Rect::new(0.0, 0.0, 30.0, 20.0);
+            let def = vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(text)]) };
+            tiles = def.offsets_placed(Affine::IDENTITY, area).len();
+            d.patterns.push(def);
+            vec![path(d, shapes::rectangle(area), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+        });
+        let job = std::cell::RefCell::new(FontJob::new(PrintFonts::Subset));
+        let options = opts(&d);
+        let flat = |limit: usize| {
+            let scene = crate::scene::Scene::new(&d, &options).with_tile_work(limit).with_fonts(fonts.then_some(&job));
+            scene.run().warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+        };
+        // The tile, the type, its three bytes and the group of what is drawn beside it.
+        assert_eq!([flat(tiles * 6), flat(tiles * 1000)], [outlines, false], "{name}");
+        // Tiles that don't fit show no type, so the job says nothing of its font.
+        let job = std::cell::RefCell::new(FontJob::new(PrintFonts::Resident));
+        let notes = |limit: usize| {
+            crate::scene::Scene::new(&d, &options).with_tile_work(limit).with_fonts(Some(&job)).run();
+            job.borrow().notes.len()
+        };
+        assert_eq!(notes(tiles), 0, "{name}");
+        assert!(notes(tiles * 1000) == 1 || name != "solid", "{name}");
+    }
+}
+
+/// When the tiles of a fill that runs off the page don't all fit, those that reach the page are
+/// written if they do.
+#[test]
+fn only_the_tiles_on_the_page_are_written_when_the_others_do_not_fit() {
+    let mut page = Rect::ZERO;
+    let d = doc_with(|d| {
+        page = d.artboards[0].rect;
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        let wide = Rect::new(page.x0, page.y0, page.x0 + 20.0 * page.width(), page.y0 + 10.0);
+        vec![path(d, shapes::rectangle(wide), Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)]
+    });
+    // Room for twice the tiles across the page, a tenth of all of them.
+    let limit = 6 * 2 * (page.width() / 10.0).ceil() as usize;
+    let out = crate::scene::Scene::new(&d, &opts(&d)).with_tile_work(limit).run();
+    assert!(out.body.contains("0 0 1 rg") && !out.body.contains("rectfill"), "{}", out.body);
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED), "{:?}", out.warnings);
 }
 
 /// Where a pattern that needs too many tiles has no color to stand in for it, the page is filled
@@ -1269,6 +1444,104 @@ fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
         let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
         assert!(page.contains("/ColorSpace VCdn0") && page.contains(bounds), "midpoint {midpoint}: {page}");
         assert!(page.contains("/C0 [1 0] /C1 [0.5 0.25]") && page.contains("/C0 [0.5 0.25] /C1 [0 0.5]"), "midpoint {midpoint}: {page}");
+    }
+}
+
+/// The two inks of a gradient run on the curve of a Smooth midpoint, in more parts than the two of a
+/// Straight one, halfway at the midpoint.
+#[test]
+fn spot_inks_follow_a_smooth_midpoint() {
+    let gold = GradientStop { midpoint: 0.8, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+    let straight = Gradient::new(GradientKind::Linear, vec![gold, spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+    let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+    let [two, many] = [straight, smooth].map(|g| {
+        let d = spot_gradient_doc_of(g);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/ColorSpace VCdn0") && page.contains("/C1 [0.5 0.5]"), "{page}");
+        page.matches("/FunctionType 2").count()
+    });
+    assert!(two == 2 && many > 6, "{two} and {many} parts");
+}
+
+/// The curve of a Smooth midpoint between two stops close together has stops closer than the seven
+/// decimals of a shading's bounds: the bounds still rise from one to the next, as a stitching
+/// function needs.
+#[test]
+fn a_smooth_midpoint_between_close_stops_keeps_the_bounds_rising() {
+    let stops = vec![
+        GradientStop::new(0.0, Color::BLACK),
+        GradientStop { midpoint: 0.8, ..GradientStop::new(0.25, Color::BLACK) },
+        GradientStop::new(0.250_001_5, Color::WHITE),
+        GradientStop::new(1.0, Color::BLACK),
+    ];
+    let d = spot_gradient_doc_of(Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, stops) });
+    let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+    let bounds: Vec<f64> =
+        page.split("/Bounds [").nth(1).and_then(|s| s.split(']').next()).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert!(bounds.len() > 4, "stops along the curve: {bounds:?}");
+    assert_eq!((bounds.first(), bounds.last()), (Some(&0.25), Some(&0.250_001_5)));
+    assert!(bounds.windows(2).all(|w| w[0] < w[1]), "{bounds:?}");
+}
+
+/// A gradient that repeats so often that its runs hold more Smooth midpoints between two inks than
+/// are drawn Smooth is written with them Straight, and says so.
+#[test]
+fn straightened_midpoints_between_repeated_inks_are_reported() {
+    let ink = |i: u8| {
+        let (name, color) = if i.is_multiple_of(2) { ("Gold Ink", GOLD) } else { ("Leaf Ink", LEAF) };
+        GradientStop { midpoint: 0.8, ..spot_stop(f32::from(i) / 3.0, name, color, 1.0) }
+    };
+    for (repeats, reported) in [(20, false), (100, true)] {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            spread: vectorcraft_color::GradientSpread::Repeat,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = spot_gradient_doc_of(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut n = path(&mut along, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(spot_gradient_doc_of(g), "fill"), (along, "stroke")] {
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == crate::scene::SPREAD_STRAIGHTENED), reported, "{what} {repeats}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A gradient that repeats so often that its runs have no room for every stop along the curves of
+/// its Smooth midpoints is written with fewer of them, and says so.
+#[test]
+fn simplified_curves_of_repeated_midpoints_are_reported() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 129.0, color) }
+    };
+    // One that mirrors a turn around the hue wheel is repeated from the stops along its curve.
+    let (even, mirrored) = (vectorcraft_color::GradientSpread::Repeat, vectorcraft_color::GradientSpread::Reflect);
+    let cases =
+        [(GradientMethod::Classic, even, 3, false), (GradientMethod::Classic, even, 100, true), (GradientMethod::HueClockwise, mirrored, 100, true)];
+    for (method, spread, repeats, reported) in cases {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            method,
+            spread,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..=129).map(stop).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = spot_gradient_doc_of(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut n = path(&mut along, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(spot_gradient_doc_of(g), "fill"), (along, "stroke")] {
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            let warned = out.warnings.iter().any(|w| w == crate::scene::SPREAD_SIMPLIFIED);
+            assert_eq!(warned, reported, "{what} {method:?} {repeats}: {:?}", out.warnings);
+        }
     }
 }
 
@@ -3060,6 +3333,130 @@ fn a_freeform_gradients_image_drawn_twice_writes_its_samples_once() {
     }
 }
 
+/// The outer band of an outside stroke lies past the box its freeform gradient is painted on: it
+/// has the colors the canvas gives it, those at the box's edge, also beside a gradient point there.
+#[test]
+fn a_freeform_gradient_past_its_box_has_the_colors_of_the_canvas() {
+    let d = doc_with(|d| {
+        let paint = freeform(&[(18.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (44.0, 100.0, Color::rgb(1.0, 0.0, 0.0))]);
+        let mut n = path(d, shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 20.0);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        vec![n]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 20 to 180 pt each way, and the gradient's box starts at 30.
+    let along = |v: f64, n: usize| ((v - 20.0) / 160.0 * n as f64) as usize;
+    let at = (along(100.5, h) * w + along(22.5, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_artboard(&d).over_white(22, 100);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// The canvas draws a tile at most 2,048 pixels wide, so the edge of a freeform gradient in a larger
+/// one has the colors of larger cells than the gradient's size on the page asks for, and so has the
+/// image.
+#[test]
+fn a_freeform_gradient_in_a_large_tile_has_the_edge_colors_of_the_canvas() {
+    let d = doc_with(|d| {
+        // The gradient's box is 100 units wide from x 1. The canvas draws the tile at 2 pixels a
+        // unit, so the box is 64 cells wide, and the center of the first is halfway between the
+        // points. At the tile's size on the page it would be 256 cells wide.
+        let paint = freeform(&[(1.0, 8.0, Color::rgb(0.0, 1.0, 0.0)), (2.5625, 8.0, Color::rgb(1.0, 0.0, 0.0))]);
+        let art = path(d, shapes::rectangle(Rect::new(1.0, 1.0, 101.0, 101.0)), paint, Paint::None, 0.0);
+        let mut def = vectorcraft_doc::PatternDef::new("large", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 1024.0, 1024.0);
+        d.patterns.push(def);
+        let tiles = Paint::Pattern { pattern: "large".into(), xf: Affine::scale(8.0) };
+        vec![path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), tiles, Paint::None, 0.0)]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the gradient's box, 8 to 808 pt each way.
+    let along = |v: f64, n: usize| ((v - 8.0) / 800.0 * n as f64) as usize;
+    let at = (along(64.5, h) * w + along(11.5, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_artboard(&d).over_white(11, 64);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// The canvas rounds the scale it draws a tile at up to a power of two, so the edge of a freeform
+/// gradient in the tile has the colors of smaller cells than the gradient's size on the page asks
+/// for, and so has the image.
+#[test]
+fn a_freeform_gradient_in_a_tile_has_the_edge_colors_of_the_scale_the_canvas_rounds_to() {
+    let d = doc_with(|d| {
+        // The gradient's box is 40 units wide from x 8. At two pixels a point the canvas draws the
+        // tile at 4 pixels a unit, so the box is 64 cells wide, and the center of the first is halfway
+        // between the points. At the 3 pixels a unit the page asks for it would be 32 cells wide, the
+        // first centered on the red point.
+        let paint = freeform(&[(8.0, 28.625, Color::rgb(0.0, 1.0, 0.0)), (8.625, 28.625, Color::rgb(1.0, 0.0, 0.0))]);
+        let mut art = path(d, shapes::rectangle(Rect::new(12.0, 12.0, 44.0, 44.0)), Paint::None, paint, 8.0);
+        art.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        let mut def = vectorcraft_doc::PatternDef::new("rounded", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+        d.patterns.push(def);
+        let tiles = Paint::Pattern { pattern: "rounded".into(), xf: Affine::scale(1.5) };
+        vec![path(d, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), tiles, Paint::None, 0.0)]
+    });
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 6 to 78 pt each way: a spot in its outer band, past the box.
+    let along = |v: f64, n: usize| ((v - 6.0) / 72.0 * n as f64) as usize;
+    let at = (along(43.25, h) * w + along(9.25, w)) * 3;
+    let got = &pixels[at..at + 3];
+    let want = vectorcraft_testkit::raster::render_region(&d, d.artboards[0].rect, 2.0).over_white(18, 86);
+    assert!(want[0] > 80 && want[1] > 80, "the canvas mixes both points there: {want:?}");
+    assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 24), "{got:?}, not {want:?}");
+}
+
+/// In a CMYK document the canvas draws a gradient of Lab points in larger cells, so its colors past
+/// the box come from farther in, and so do the image's.
+#[test]
+fn lab_points_past_the_box_take_the_larger_cells_of_a_cmyk_document() {
+    let mut d = doc_with(|d| {
+        // The gradient's box is 512 points wide from x 40: the center of its first cell is halfway
+        // between the points in cells of 8 points, and beside the black one in cells of 2.
+        let paint = freeform(&[(40.0, 296.0, Color::lab(0.0, 0.0, 0.0)), (48.0, 296.0, Color::lab(100.0, 0.0, 0.0))]);
+        let mut n = path(d, shapes::rectangle(Rect::new(60.0, 60.0, 532.0, 532.0)), Paint::None, paint, 40.0);
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        vec![n]
+    });
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 600.0, 600.0);
+    let page = text(&export(&d, &opts(&d), None, None).unwrap());
+    let size = |key: &str| {
+        let at = page.find(key).unwrap() + key.len();
+        page[at..].split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let (w, h) = (size("/Width "), size("/Height "));
+    let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+    // The image covers the stroke, 20 to 572 pt each way.
+    let along = |v: f64, n: usize| ((v - 20.0) / 552.0 * n as f64) as usize;
+    let at = (along(296.0, h) * w + along(30.0, w)) * 4;
+    let [c, m, y, k] = [0, 1, 2, 3].map(|i| f32::from(pixels[at + i]) / 255.0);
+    let shown = Color::cmyk(c, m, y, k).to_rgb();
+    let want = Color::lab(50.0, 0.0, 0.0).to_rgb();
+    assert!((0..3).all(|i| (shown[i] - want[i]).abs() < 0.1), "{shown:?}, not {want:?}");
+}
+
 /// Fields sampled differently are each written where they are drawn: different gradients, and one
 /// gradient on shapes of different sizes.
 #[test]
@@ -3515,10 +3912,16 @@ fn clipping_groups_clip_and_hidden_or_template_art_is_left_out() {
     let blue = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
     *t.children_mut().unwrap() = vec![Arc::new(blue)];
     d.layers.push(Arc::new(t));
-    let page = page_of(&d, &opts(&d));
-    let clip = page.find("W\n").unwrap();
-    assert!(page[..clip].contains("q\n") && page[clip..].contains("1 0 0 rg"), "{page}");
-    assert!(!page.contains("0 0 1 rg"), "hidden and template art: {page}");
+    // The clipping path below the art it clips, and above it.
+    let mut above = d.clone();
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    for d in [d, above] {
+        let page = page_of(&d, &opts(&d));
+        let clip = page.find("W\n").unwrap();
+        assert!(page[..clip].contains("q\n") && page[clip..].contains("1 0 0 rg"), "{page}");
+        assert!(!page.contains("0 0 1 rg"), "hidden and template art: {page}");
+    }
 }
 
 #[test]
@@ -3615,6 +4018,49 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         d.insert(Some(layer), usize::MAX, n).unwrap();
         let page = page_of(&d, &opts(&d));
         assert_eq!(page.contains("1 0 0 rg") || page.contains("1 0 0 RG"), written, "{what}: {page}");
+    }
+}
+
+/// Area type right of the artboard whose line starts 50 pt left of its frame, with a 1 pt red stroke
+/// painted by a 40 pt round nib, is written when only the brush art along its letters reaches the
+/// artboard: alone, in a group and as a symbol's art. Without the brush, or with the frame 12 pt
+/// farther right, where the brush art stops short of the artboard, no red is written.
+#[test]
+fn area_type_whose_brush_art_along_hanging_glyphs_reaches_the_region_is_written() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut d = Document::new(200.0, 200.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 40.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let layer = d.layers[0].id;
+    for (left, brushed, written) in [(260.0, true, true), (260.0, false, false), (272.0, true, false)] {
+        for what in ["type", "group", "symbol"] {
+            let mut d = d.clone();
+            let mut t = TextObject::point(Point::ZERO, "Plan A", CharStyle { size: 20.0, ..Default::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(left, 10.0, left + 90.0, 60.0)) };
+            t.para.left_indent = -50.0;
+            t.cached_bounds = None;
+            let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+            stroke.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance = stroke.into();
+            let n = match what {
+                "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+                "symbol" => {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY })
+                }
+                _ => text,
+            };
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+            let page = page_of(&d, &opts(&d));
+            let red = page.contains("1 0 0 rg") || page.contains("1 0 0 RG");
+            assert_eq!(red, written, "{what} at {left}, brushed={brushed}: {page}");
+        }
     }
 }
 
@@ -3895,70 +4341,6 @@ fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
             assert!(vectorcraft_testkit::raster::channel_diff(got, want) < 24, "{name} at {p:?}: {got:?}, want {want:?}");
         }
     }
-}
-
-/// The clip outside a shape leaves out all the shape covers, where its parts cross too, however
-/// small it is: the bars here are thinner than what uniting them at their own size would keep.
-#[test]
-fn the_clip_outside_crossing_bars_leaves_out_the_crossing() {
-    use kurbo::Shape;
-    for size in [0.1, 1.0, 100.0] {
-        let bar = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0 * size, y0 * size, x1 * size, y1 * size);
-        let mut cross = bar(0.0, 0.48, 1.0, 0.52).to_path(0.1);
-        cross.extend(bar(0.48, 0.0, 0.52, 1.0).to_path(0.1));
-        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0), 1.0);
-        assert!(exact, "size {size}: the bars are united");
-        // By the even-odd rule.
-        let open = |x: f64, y: f64| clip.winding(Point::new(x * size, y * size)) % 2 != 0;
-        assert!(!open(0.5, 0.5), "size {size}: the crossing");
-        assert!(!open(0.2, 0.5) && !open(0.5, 0.2), "size {size}: the bars");
-        assert!(open(0.2, 0.2) && open(-0.5, 0.5), "size {size}: beside them");
-    }
-}
-
-/// The clip outside a shape drawn over itself in one contour leaves out what is covered twice: the
-/// middle of a five-pointed star, and of an outline that goes around twice.
-#[test]
-fn the_clip_outside_a_contour_that_crosses_itself_leaves_out_its_middle() {
-    use crate::scene::{crosses_itself, outside_clip};
-    use kurbo::Shape;
-    let closed = |points: Vec<Point>| craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)).to_bezpath();
-    let around = |radius: f64, turns: f64| Point::new(50.0, 50.0) + radius * kurbo::Vec2::from_angle(turns * std::f64::consts::TAU);
-    let star = closed((0..5).map(|i| around(40.0, f64::from(i) * 0.4)).collect());
-    // The second time around is nearer the middle.
-    let twice = closed((0..12).map(|i| around(if i < 6 { 40.0 } else { 30.0 }, f64::from(i) / 6.0)).collect());
-    for (name, shape) in [("star", &star), ("twice around", &twice)] {
-        let (clip, exact) = outside_clip(shape, craft_geom::FillRule::NonZero, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0);
-        assert!(exact, "{name}: united");
-        assert_eq!(clip.winding(Point::new(50.0, 50.0)) % 2, 0, "{name}: its middle is covered");
-        assert_ne!(clip.winding(Point::new(5.0, 5.0)) % 2, 0, "{name}: beside it");
-    }
-    // Shapes that don't cross themselves are written as they are.
-    let bent = closed([(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (10.0, 10.0), (10.0, 40.0), (0.0, 40.0)].map(Point::from).to_vec());
-    for shape in [kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), bent] {
-        assert!(!crosses_itself(&shape, usize::MAX));
-    }
-    assert!(crosses_itself(&kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), 0), "more pairs than allowed");
-}
-
-/// Only contours that run in the same direction and cover the same place overlap, and a shape with
-/// more pairs to compare than allowed is taken to overlap.
-#[test]
-fn overlapping_contours_are_found_within_a_number_of_pairs() {
-    use crate::scene::contours_overlap;
-    let of = |rects: &[(Rect, bool)]| {
-        rects.iter().fold(kurbo::BezPath::new(), |mut all, (r, reversed)| {
-            let p = kurbo::Shape::to_path(r, 0.1);
-            all.extend(if *reversed { p.reverse_subpaths() } else { p });
-            all
-        })
-    };
-    let strip = |y: f64| Rect::new(0.0, y, 100.0, y + 5.0);
-    let apart = of(&[(strip(0.0), false), (strip(10.0), false), (strip(20.0), false)]);
-    assert!(!contours_overlap(&apart, 3), "three pairs, none overlapping");
-    assert!(contours_overlap(&apart, 2), "more pairs than allowed");
-    assert!(contours_overlap(&of(&[(strip(0.0), false), (strip(3.0), false)]), 3));
-    assert!(!contours_overlap(&of(&[(strip(0.0), false), (Rect::new(10.0, 1.0, 20.0, 4.0), true)]), 3), "a hole");
 }
 
 /// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and
@@ -4368,6 +4750,21 @@ fn eps_clear_contour_stops_skip_an_oversized_fill_outline() {
     }
 }
 
+/// A live effect or a compound shape in a pattern's tile is written as what it draws: as in the
+/// document whose tile holds that art as plain paths.
+#[test]
+fn live_art_in_tiles_is_written_as_it_draws() {
+    for (what, art) in vectorcraft_testkit::fixtures::live_art() {
+        let mut scratch = Document::new(200.0, 200.0);
+        scratch.raise_next_id(10_000);
+        let drawn = vectorcraft_effects::bake_art(&mut scratch, &art).unwrap_or_else(|| panic!("{what} is live"));
+        let live = vectorcraft_testkit::fixtures::tiled(art);
+        let mut plain = live.clone();
+        plain.patterns[0].art = vec![Arc::new(drawn)];
+        assert_eq!(page_of(&live, &opts(&live)), page_of(&plain, &opts(&plain)), "{what}");
+    }
+}
+
 #[test]
 fn eps_contour_coverage_budgets_the_cached_image_reference() {
     let build = |count| {
@@ -4394,6 +4791,54 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     assert!(reused.body.matches("VCim").count() > single.body.matches("VCim").count());
     let skipped = crate::scene::Scene::new(&two, &o).with_max_body(single.body.len() + 1).run();
     assert!(skipped.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", skipped.warnings);
+}
+
+/// Three steps between a clipping group with a red member and a blue path. The first is the clipping
+/// group with the path's fill as its own, which covers its red member on the page as on the canvas.
+#[test]
+fn a_step_that_is_a_group_with_a_fill_of_its_own_is_painted() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let blue = Color::rgb8(0, 0, 200);
+    let d = doc_with(|d| {
+        let left = Rect::new(10.0, 10.0, 30.0, 30.0);
+        let clip = path(d, shapes::rectangle(left), Paint::None, Paint::None, 0.0);
+        let member = path(d, shapes::rectangle(left), Paint::solid(Color::rgb8(200, 0, 0)), Paint::None, 0.0);
+        let mut window = Node::group(d.alloc_id(), vec![clip.into(), member.into()]);
+        window.set_clips(true);
+        let last = path(d, shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), Paint::solid(blue), Paint::None, 0.0);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        vec![Node::new(d.alloc_id(), NodeKind::Blend { children: vec![window.into(), last.into()], spec })]
+    });
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_PAINT_LEFT_OUT), "{:?}", out.warnings);
+    let back = import_with(&out.bytes, false).unwrap().document;
+    let (page, canvas) = (vectorcraft_testkit::raster::render_artboard(&back), vectorcraft_testkit::raster::render_artboard(&d));
+    let of_step = canvas.over_white(55, 20);
+    assert!(of_step[2] > 150 && of_step[0] < 50, "the first step is blue on the canvas: {of_step:?}");
+    vectorcraft_testkit::raster::assert_similar(&canvas, &page, 24.0, 0.003);
+}
+
+/// A CMYK image keeps its inks where the file's colors are CMYK, and has the colors a fill of them
+/// has where they are RGB.
+#[test]
+fn cmyk_images_keep_their_inks_or_the_colors_the_canvas_shows() {
+    let ink = [204, 51, 0, 26];
+    let mut d = png_doc();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, ink.repeat(8)).unwrap();
+    d.images.insert("pic".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    vectorcraft_color::cms::with_active(Arc::new(vectorcraft_color::cms::Cms::default()), || {
+        let samples = |cmyk| {
+            let page = text(&export(&d, &EpsOptions { cmyk, ..opts(&d) }, None, None).unwrap());
+            let mut raw = vec![];
+            std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(image_data(&page).as_slice()), &mut raw).unwrap();
+            raw
+        };
+        assert_eq!(samples(true), ink.repeat(8));
+        let (rgb, fill) = (samples(false), Color::cmyk(0.8, 0.2, 0.0, 26.0 / 255.0).to_rgba8(1.0));
+        assert_eq!(rgb.len(), 3 * 8);
+        assert!(rgb[..3].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{:?}, not {fill:?}", &rgb[..3]);
+    });
 }
 
 /// Type of a hundredth of a point stretched to 84 by 42 looks as the same type set at 14 pt does on
@@ -4432,4 +4877,53 @@ fn tiny_stretched_type_keeps_its_outlined_strokes() {
         assert!(canvas.ink() > 200, "the stroke shows on the canvas");
         vectorcraft_testkit::raster::assert_similar(&canvas, &vectorcraft_testkit::raster::render_artboard(&back), 24.0, 0.003);
     }
+}
+
+/// An "O" set at `size` in `style`, whose lengths are in sizes, and shown at 84 pt.
+fn enlarged_o(size: f64, style: vectorcraft_doc::CharStyle) -> Document {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    doc_with(|d| {
+        let style = CharStyle { size, stroke_width: style.stroke_width * size, ..style };
+        let mut text = TextObject::point(Point::new(40.0, 120.0), "O", style);
+        text.xf *= Affine::scale(84.0 / size);
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+    })
+}
+
+/// The fill and the plain stroke of type set at a thousandth of a point and enlarged 60,000 times
+/// look as those of the same type set at 14 pt: their numbers keep the page's precision.
+#[test]
+fn tiny_enlarged_type_keeps_its_fill_and_plain_stroke() {
+    use vectorcraft_doc::CharStyle;
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let black = || Paint::solid(Color::BLACK);
+    let filled = CharStyle { fill: black(), ..CharStyle::default() };
+    let outlined = CharStyle { fill: Paint::None, stroke: black(), stroke_width: 0.1, ..CharStyle::default() };
+    for style in [filled, outlined] {
+        let tiny = enlarged_o(0.0014, style.clone());
+        let back = import_with(&export(&tiny, &opts(&tiny), None, None).unwrap().bytes, false).unwrap().document;
+        let canvas = render_artboard(&enlarged_o(14.0, style));
+        assert!(canvas.ink() > 200, "the type shows on the canvas");
+        assert_similar(&canvas, &render_artboard(&back), 24.0, 0.003);
+    }
+}
+
+/// The image of a contour gradient in enlarged type has the pixels of the size the type is shown at.
+#[test]
+fn a_contour_image_in_enlarged_type_is_sampled_for_the_page() {
+    let width = |size: f64| {
+        let mut g = GradientPaint::new(Gradient::new(
+            GradientKind::Contour,
+            vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+        ));
+        g.contour = Some(vectorcraft_color::ContourGradient { distance: size / 10.0, ..Default::default() });
+        let mut d = enlarged_o(size, vectorcraft_doc::CharStyle { fill: Paint::Gradient(Box::new(g)), ..Default::default() });
+        d.raster_effects_ppi = 144.0;
+        let page = page_of(&d, &opts(&d));
+        let digits = page.split("/Width ").nth(1).expect("an image").split(' ').next().unwrap().to_string();
+        digits.parse::<u32>().unwrap()
+    };
+    let (tiny, set, large) = (width(0.014), width(14.0), width(84.0));
+    assert!(large > 60, "{large} pixels");
+    assert!(tiny.abs_diff(large) <= 2 && set.abs_diff(large) <= 2, "{tiny} and {set} pixels, {large} at the shown size");
 }

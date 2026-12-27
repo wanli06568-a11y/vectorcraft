@@ -434,7 +434,7 @@ impl<'s, 'a> Search<'s, 'a> {
         }
         match &n.kind {
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-                let Some((clip, rest)) = children.split_first() else { return false };
+                let Some((clip, mut rest)) = vectorcraft_doc::split_clipping_path(children) else { return false };
                 let paint = clip.clip_paint();
                 if paint.background.is_some_and(|part| self.node(&part, page, inside)) {
                     return true;
@@ -451,7 +451,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 let page = page.map(|page| page.intersect(region));
                 let inside = At { area: inside.area.map(|area| area.intersect(region)), ..inside };
                 let has_area = |r: Rect| r.x0 < r.x1 && r.y0 < r.y1;
-                has_area(region) && page.is_none_or(has_area) && rest.iter().any(|c| self.node(c, page, inside))
+                has_area(region) && page.is_none_or(has_area) && rest.any(|c| self.node(c, page, inside))
             }
             // These draw their members in other places than the members' own.
             NodeKind::Repeat(_)
@@ -1161,13 +1161,14 @@ impl<'s, 'a> Search<'s, 'a> {
             // Hidden objects of a tile are not written.
             let found = def.art.iter().filter(|art| art.visible).any(|art| {
                 // Each object of a tile is drawn about its own origin, whatever origin the art around
-                // the tile is rebased to: its pattern paints are rebased to that origin.
+                // the tile is rebased to.
                 let origin = tile_origin(def.tile, art, &search.ex.symbols);
                 let may_move = form == Tiles::Moved || may_move_object(def, art, origin, !expanded, &search.ex.symbols);
-                let paints = if origin == Vec2::ZERO { PaintTransforms::Stored } else { PaintTransforms::Rebased };
+                // Expanded tiles are placed with the paint's transform, and their pattern paints move to
+                // the object's origin when they are written. The art of a cell is searched as it is
+                // drawn there, already moved.
+                let paints = if expanded && origin != Vec2::ZERO { PaintTransforms::Rebased } else { PaintTransforms::Stored };
                 let at = At { paints, area: Some(TILE_PAGE), moved: may_move, ..at };
-                // Expanded tiles are placed with the paint's transform. The art of a cell is
-                // searched as it is drawn there.
                 let moved = (!expanded && origin != Vec2::ZERO).then(|| drawn_about(Node::clone(art), origin));
                 let page = (!expanded).then_some(TILE_PAGE);
                 search.with_origin(origin, |search| !search.charge(art) || search.node(moved.as_ref().unwrap_or(art), page, at))

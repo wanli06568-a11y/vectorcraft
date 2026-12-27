@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, ArcPath, PathData, Point};
 use kurbo::{ParamCurveArclen, PathSeg};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
     AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, DocSetup, Document, FirstBaseline, HyphenationOptions, JustificationOptions,
@@ -31,7 +31,10 @@ use vectorcraft_doc::{
     ScriptMetrics, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
 };
 
-use crate::{ai_ops, ps};
+use super::paints::writable_gradient;
+use crate::ai_ops::{self, block_spaced};
+use crate::gradient_key::gradient_key;
+use crate::ps;
 
 mod char_sheets;
 mod para_sheets;
@@ -41,10 +44,10 @@ use char_sheets::CharSheets;
 pub(in crate::ai_editing) use char_sheets::{CHARACTER_STYLES, in_styles};
 pub(in crate::ai_editing) use para_sheets::PARAGRAPH_STYLES;
 use para_sheets::ParaSheets;
-use sheets::{Sheets, StyleScales};
+use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -93,6 +96,14 @@ impl V {
     }
 
     /// The value at the keys `path` of the dictionaries nested in `self`.
+    fn get(&self, path: &[u32]) -> Option<&V> {
+        path.iter().try_fold(self, |v, key| match v {
+            V::Dict(d) => d.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        })
+    }
+
+    /// [`Self::get`], to change it.
     fn at(&mut self, path: &[u32]) -> Option<&mut V> {
         path.iter().try_fold(self, |v, key| match v {
             V::Dict(d) => d.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -197,6 +208,31 @@ fn dict(pairs: Vec<(u32, V)>) -> V {
 /// here (0 Hard, 1 Soft), as the reader's `kinsoku_sets` reads them.
 const KINSOKU_SETS: [&str; 2] = ["PhotoshopKinsokuHard", "PhotoshopKinsokuSoft"];
 
+/// The key of a paragraph's Mojikumi set.
+const MOJIKUMI: u32 = 28;
+/// The document's Mojikumi sets, in order, each with its name: a paragraph's key 28 is its set's index
+/// here, as the reader's `mojikumi_sets` reads them. None is `/nil`, and Line-end Punctuation Half
+/// Width has no name there.
+const MOJIKUMI_SETS: [(Mojikumi, &str); 7] = [
+    (Mojikumi::GyomatsuYakumonoHankaku, "GyomatsuYakumonoHankaku"),
+    (Mojikumi::YakumonoHankaku, "YakumonoHankaku"),
+    (Mojikumi::GyomatsuYakumonoZenkaku, "GyomatsuYakumonoZenkaku"),
+    (Mojikumi::YakumonoZenkaku, "YakumonoZenkaku"),
+    (Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, "GyomatsuYakumonoZenkakuOrHankaku"),
+    (Mojikumi::TsumeGumi, "TsumeGumi"),
+    (Mojikumi::BetaGumi, "BetaGumi"),
+];
+
+/// The place of Mojikumi set `set` in the document's sets ([`MOJIKUMI_SETS`]), if it is one of them.
+fn mojikumi_index(set: Mojikumi) -> Option<i64> {
+    MOJIKUMI_SETS.iter().position(|(s, _)| *s == set).and_then(|i| i64::try_from(i).ok())
+}
+
+/// The index of the paragraph's Mojikumi set, or of the set its custom set is based on.
+fn para_mojikumi(p: &ParaStyle) -> Option<i64> {
+    mojikumi_index(p.mojikumi_set.as_ref().map_or(p.mojikumi, |custom| custom.base))
+}
+
 /// A resource set: its resources, each `<< /0 resource >>`, and its display list.
 fn set(resources: Vec<V>, display: bool) -> V {
     let mut d = vec![(0, V::List(resources.into_iter().map(|r| dict(vec![(0, r)])).collect()))];
@@ -209,8 +245,8 @@ fn set(resources: Vec<V>, display: bool) -> V {
 /// A paint: kind 0 gray (`[alpha, lightness]`), 1 RGB, 2 CMYK, as the reader's `paint` reads them.
 /// RGB values are an RGB color's own (in the working RGB space) and a Lab color's converted into
 /// the working RGB space ([`ai_ops::rgb_values`]). With `style`, the art style that links the color
-/// to its swatch or paints a pattern (key 5, [`TextDoc::link`]): the reader takes the style's
-/// color, at its tint, or its pattern in place of these values.
+/// to its swatch or paints a pattern or gradient (key 5, [`TextDoc::link`]): the reader takes the
+/// style's color, at its tint, its pattern or its gradient in place of these values.
 fn paint(c: &Color, style: Option<&str>) -> V {
     let (kind, values) = match *c {
         Color::Gray { k } => (0, vec![1.0 - f64::from(k.clamp(0.0, 1.0))]),
@@ -232,62 +268,142 @@ pub(super) enum LinkKey {
     Swatch(String, u32),
     /// A pattern: its name and the bits of its placement in the document or a symbol's space.
     Pattern(String, [u64; 6]),
+    /// A gradient, placed in the document.
+    Gradient(GradientLink),
 }
 
-/// The art style paint `p` (a pattern placed in the document) needs, if it needs one.
+/// A gradient of type as a key: equal to another with the same stops, place and swatch.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct GradientLink(Box<GradientPaint>);
+
+impl Eq for GradientLink {}
+
+impl std::hash::Hash for GradientLink {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // 0 and -0 are equal, so they hash alike.
+        let bits = |v: f64| (v + 0.0).to_bits();
+        let GradientPaint { gradient, geom, angle, swatch, freeform, contour } = &*self.0;
+        (gradient_key(gradient), bits(*angle), swatch).hash(state);
+        let geom = geom.map(|g| ([g.start.x, g.start.y, g.end.x, g.end.y, g.aspect].map(bits), g.focal.map(|f| [f.x, f.y].map(bits))));
+        geom.hash(state);
+        contour.map(|c| (bits(c.distance), std::mem::discriminant(&c.direction))).hash(state);
+        // Freeform points a linear or radial gradient still has: their places tell them apart.
+        let points = freeform.as_ref().map(|f| f.points.iter().map(|p| [p.at.x, p.at.y].map(bits)).collect::<Vec<_>>());
+        points.hash(state);
+    }
+}
+
+/// The art style paint `p` (a pattern or gradient placed in the document) needs, if it needs one.
 fn link_key(p: &Paint) -> Option<LinkKey> {
     match p {
         Paint::Solid { swatch: Some(name), tint, .. } => Some(LinkKey::Swatch(name.clone(), tint.to_bits())),
         Paint::Pattern { pattern, xf } => Some(LinkKey::Pattern(pattern.clone(), xf.as_coeffs().map(f64::to_bits))),
+        Paint::Gradient(g) => Some(LinkKey::Gradient(GradientLink(g.clone()))),
         _ => None,
     }
 }
 
 /// The color the text document holds for paint `p`, when it can hold the paint: a solid color, none,
-/// or for a pattern black, which the pattern's art style replaces ([`TextDoc::link`]).
+/// or for a pattern or a gradient the data holds as one ([`writable_gradient`]) black, which the
+/// paint's art style replaces ([`TextDoc::link`]).
 fn held_color(p: &Paint) -> Option<Option<Color>> {
     match p {
         Paint::Solid { color, .. } => Some(Some(*color)),
         Paint::Pattern { .. } => Some(Some(Color::gray(1.0))),
+        Paint::Gradient(g) => writable_gradient(&g.gradient).then_some(Some(Color::gray(1.0))),
         Paint::None => Some(None),
-        Paint::Gradient(_) => None,
     }
 }
 
-/// Paint `p` of type whose matrix is `xf`, a pattern's placement taken from the type's own space
-/// into the document's.
-fn placed_paint(p: &Paint, xf: Affine) -> Cow<'_, Paint> {
+/// Is `p` a pattern or a gradient, which an art style has to hold with its place in the document?
+fn needs_place(p: &Paint) -> bool {
+    matches!(p, Paint::Pattern { .. } | Paint::Gradient(_))
+}
+
+/// Takes the place of `p`, a pattern's or a placed gradient's, from the space of type whose matrix
+/// is `xf` into the document's.
+fn place(p: &mut Paint, xf: Affine) {
     match p {
-        Paint::Pattern { pattern, xf: own } => Cow::Owned(Paint::Pattern { pattern: pattern.clone(), xf: xf * *own }),
-        p => Cow::Borrowed(p),
+        Paint::Pattern { xf: own, .. } => *own = xf * *own,
+        Paint::Gradient(g) => g.transform(xf),
+        _ => {}
     }
 }
 
-/// `run` of type whose matrix is `xf`, with its patterns placed in the document ([`placed_paint`]).
+/// Paint `p` of type whose matrix is `xf`, placed in the document ([`place`]).
+fn placed_paint(p: &Paint, xf: Affine) -> Cow<'_, Paint> {
+    if !needs_place(p) {
+        return Cow::Borrowed(p);
+    }
+    let mut p = p.clone();
+    place(&mut p, xf);
+    Cow::Owned(p)
+}
+
+/// `run` of type whose matrix is `xf`, with its patterns and gradients placed in the document
+/// ([`place`]).
 fn placed_run(mut run: TextRun, xf: Affine) -> TextRun {
     for p in [&mut run.style.fill, &mut run.style.stroke] {
-        if let Paint::Pattern { xf: own, .. } = p {
-            *own = xf * *own;
-        }
+        place(p, xf);
     }
     run
 }
 
-/// The fills and strokes of type `t`'s runs, patterns placed in the document ([`placed_paint`]).
-/// Runs without characters aren't written, so their patterns are left out.
-fn run_paints(t: &TextObject) -> impl Iterator<Item = Cow<'_, Paint>> {
-    t.runs.iter().flat_map(|r| {
-        [&r.style.fill, &r.style.stroke]
-            .into_iter()
-            .filter(|p| !r.text.is_empty() || !matches!(p, Paint::Pattern { .. }))
-            .map(|p| placed_paint(p, t.xf))
+/// Has type `t` a character, white space included?
+pub(super) fn has_characters(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| !r.text.is_empty())
+}
+
+/// Has type `t` characters other than white space?
+fn has_words(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace()))
+}
+
+/// Is type `t` without words ([`has_words`]) area type or type on a path that draws nothing: no
+/// painted frame or path, and no line, tab leader or list marker on its white space? The reader makes
+/// an empty frame or path of such a story, and leaves blank point type out.
+fn blank_frame(t: &TextObject) -> bool {
+    if matches!(t.kind, TextKind::Point) || has_words(t) || t.type_path_appearance().is_some() {
+        return false;
+    }
+    let lined = |r: &TextRun| !r.text.is_empty() && (r.style.underline || r.style.strikethrough);
+    let (characters, tabbed) = (has_characters(t), t.runs.iter().any(|r| r.text.contains('\t')));
+    let marked = |p: &ParaStyle| (characters && p.list.is_some()) || (tabbed && p.tabs.iter().any(|s| !s.leader.is_empty()));
+    !t.runs.iter().any(lined) && !stored_paras(t).iter().any(marked)
+}
+
+/// The fills and strokes of the runs of `texts`, one text object or the frames of a thread, patterns
+/// and gradients placed in the document ([`placed_paint`]). Runs without characters aren't written,
+/// so their patterns and gradients are left out, but for the first run where no text has a
+/// character: its style is the story's.
+fn run_paints<'t>(texts: &[&'t TextObject]) -> impl Iterator<Item = Cow<'t, Paint>> {
+    let characters = texts.iter().any(|t| has_characters(t));
+    texts.iter().copied().enumerate().flat_map(move |(k, t)| {
+        t.runs.iter().enumerate().flat_map(move |(i, r)| {
+            let written = if characters { !r.text.is_empty() } else { (k, i) == (0, 0) };
+            [&r.style.fill, &r.style.stroke].into_iter().filter(move |p| written || !needs_place(p)).map(move |p| placed_paint(p, t.xf))
+        })
     })
 }
 
-/// Has a character of type `t` a pattern fill or stroke?
-pub(super) fn patterned(t: &TextObject) -> bool {
-    let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
-    t.runs.iter().any(|r| !r.text.is_empty() && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
+/// Has a character of type `t` a fill or stroke that `is` tells, or its first run in type without
+/// characters?
+fn painted_with(t: &TextObject, is: fn(&Paint) -> bool) -> bool {
+    let characters = has_characters(t);
+    let written = |i: usize, r: &TextRun| if characters { !r.text.is_empty() } else { i == 0 };
+    t.runs.iter().enumerate().any(|(i, r)| written(i, r) && (is(&r.style.fill) || is(&r.style.stroke)))
+}
+
+/// Has a character of type `t` a pattern or gradient fill or stroke, or its first run in type
+/// without characters?
+pub(super) fn placed_paints(t: &TextObject) -> bool {
+    painted_with(t, needs_place)
+}
+
+/// Has a character of type `t` a gradient fill or stroke, or its first run in type without
+/// characters?
+pub(super) fn graded(t: &TextObject) -> bool {
+    painted_with(t, |p| matches!(p, Paint::Gradient(_)))
 }
 
 /// Can the text document hold type `t` of object `n` as it is: type it holds ([`holds_type`]) with
@@ -298,9 +414,9 @@ pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) ->
 
 /// Can the text document hold type `t`, whatever the appearance of its object: point type that isn't
 /// mirrored, or area type or type on a path that is only moved ([`shape`]); characters other than
-/// inline graphics and ruby; solid or pattern fills and strokes (each pattern needs an art style too,
-/// [`TextDoc::patterns_held`]); some text? Area type with wrap shapes only when `wrap_held`
-/// ([`wraps_held`]).
+/// inline graphics and ruby; solid, pattern or gradient fills and strokes (each pattern and gradient
+/// needs an art style too, [`TextDoc::places_held`]); some text, or an empty frame or path that draws
+/// nothing ([`blank_frame`])? Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
 pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool {
     let xf = t.xf.as_coeffs();
     let shape_ok = match &t.kind {
@@ -318,7 +434,7 @@ pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool
         && (t.wrap.is_empty() || wrap_held)
         && t.ruby.is_empty()
         && !t.stacks_warichu()
-        && t.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace()))
+        && (has_words(t) || blank_frame(t))
         && runs_held(t)
         && within_reader(t, story_scale(t))
 }
@@ -337,11 +453,13 @@ fn story_scale(t: &TextObject) -> f64 {
 /// The space of type `t`, whose object is moved by `xf` before it is written → the space of what it
 /// is read back as. Point type comes back at the size it is drawn at, its matrix without the scale
 /// ([`story_scale`]). Area type and type on a path come back with their frame or path where it lies,
-/// and type the text document can't hold ([`holds_type`]) as its outlines there.
+/// and type the text document can't hold ([`holds_type`]) as its outlines there, as type with a
+/// gradient is in a symbol's art ([`Writer::held_texts`]).
 pub(super) fn read_space(t: &TextObject, xf: Affine) -> Affine {
     let mut placed = t.clone();
     placed.transform(xf);
-    if matches!(t.kind, TextKind::Point) && holds_type(&placed, true) { Affine::scale(1.0 / story_scale(&placed)) } else { placed.xf }
+    let held = matches!(t.kind, TextKind::Point) && !graded(t) && holds_type(&placed, true);
+    if held { Affine::scale(1.0 / story_scale(&placed)) } else { placed.xf }
 }
 
 /// Is a stroke that a dynamic symbol's instance gives type `t`, whose object is moved by `xf` before
@@ -395,24 +513,10 @@ fn stored_paras(t: &TextObject) -> &[ParaStyle] {
     t.paras.get(..n).filter(|p| !p.is_empty()).unwrap_or(std::slice::from_ref(&t.para))
 }
 
-/// Type `t` with the word spacing its layout sets it in as its paragraphs' own, which is Dynamic
-/// Text's word gap for area type with Block on ([`TextObject::layout_justification`]); `t` itself
-/// otherwise. The text document has no key for the setting.
-fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
-    if !t.dynamic_text || !matches!(t.kind, TextKind::Area { .. }) {
-        return Cow::Borrowed(t);
-    }
-    let mut spaced = t.clone();
-    for p in spaced.para_styles_mut() {
-        p.justification = t.layout_justification(p);
-    }
-    Cow::Owned(spaced)
-}
-
 /// Type `t` ([`block_spaced`]) without the attributes its story can do without when it has no room
-/// for them: manual kerning other than 0, language, hyphenation options, justification options and
-/// tab stops. Type with Block on keeps its justification options, whose word spacing its sizes are
-/// fitted with.
+/// for them: manual kerning other than 0, language, hyphenation options, justification options,
+/// tab stops and the Mojikumi set. Type with Block on keeps its justification options, whose word
+/// spacing its sizes are fitted with.
 fn without_options(t: &TextObject) -> TextObject {
     let mut bare = t.clone();
     for r in &mut bare.runs {
@@ -426,6 +530,10 @@ fn without_options(t: &TextObject) -> TextObject {
             p.justification = JustificationOptions::default();
         }
         p.tabs.clear();
+        if para_mojikumi(p).is_some() {
+            p.mojikumi = Mojikumi::None;
+            p.mojikumi_set = None;
+        }
     }
     bare
 }
@@ -435,23 +543,48 @@ type Entries = Vec<(u32, V)>;
 
 /// Calls `f` with each dictionary of the written story `story` that can hold an attribute it can do
 /// without ([`without_options`]), and the keys of those attributes there. `block`: its type has Block
-/// on, whose justification options are not among them.
-fn story_options(story: &mut V, block: bool, f: &mut dyn FnMut(&mut Entries, &[u32])) {
+/// on, whose justification options are not among them. The keys of an attribute are left out where the
+/// run's sheet in `styles` (the character and the paragraph styles written) sets it, and the run
+/// writes only the sheet's values and those of type without it: without the keys of these the run
+/// would have the sheet's.
+fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &mut dyn FnMut(&mut Entries, &[u32])) {
     // Manual kerning, in the story's text.
     if let Some(V::Dict(model)) = story.at(&[0]) {
         f(model, &[8]);
     }
-    // The hyphenation options and tab stops of a paragraph with its justification options, and the
-    // language of a run.
-    let para: &[u32] = if block { &[10, 11, 12, 13, 14, 15, 30] } else { &[7, 10, 11, 12, 13, 14, 15, 17, 18, 19, 30] };
-    for (key, options) in [(5, para), (6, &[38])] {
+    // The hyphenation options, tab stops, Mojikumi set and justification options of a paragraph,
+    // and the language of a run.
+    let para: [&[u32]; 4] = [&[10, 11, 12, 13, 14, 15], &[30], &[MOJIKUMI], if block { &[] } else { &[7, 17, 18, 19] }];
+    let char: [&[u32]; 1] = [&[38]];
+    let (para_unset, char_unset) = (para_sheets::unset(&[]), char_sheets::unset(&[]));
+    for (key, attributes, based_on, sheets, unset) in [(5, &para[..], 6, paras, &para_unset), (6, &char[..], 5, chars, &char_unset)] {
         let Some(V::List(runs)) = story.at(&[0, key, 0]) else { continue };
         for run in runs {
+            let at = match run.at(&[0, 0, based_on]) {
+                Some(V::Int(i)) => usize::try_from(*i).unwrap_or(0),
+                _ => 0,
+            };
             if let Some(V::Dict(features)) = run.at(&[0, 0, key]) {
-                f(features, options);
+                let over_style = |(k, v): &(u32, V)| sheets.sets(at, *k) && unset.iter().any(|(u, d)| u == k && same(d, v));
+                let needed = |entry: &(u32, V)| !over_style(entry) && !sheets.gives(at, entry.0, &entry.1);
+                let own = |keys: &&&[u32]| features.iter().any(|entry| keys.contains(&entry.0) && needed(entry));
+                let options: Vec<u32> = attributes.iter().filter(own).flat_map(|keys| keys.iter().copied()).collect();
+                f(features, &options);
             }
         }
     }
+}
+
+/// Takes the attributes it can do without ([`story_options`]) out of the written story `story`, whose
+/// runs then have those of their sheets. Whether it had any.
+fn drop_options(story: &mut V, block: bool, styles: [&Sheets; 2]) -> bool {
+    let mut had = false;
+    story_options(story, block, styles, &mut |entries, options| {
+        let before = entries.len();
+        entries.retain(|(k, _)| !options.contains(k));
+        had |= entries.len() < before;
+    });
+    had
 }
 
 /// Type `t` to ask [`holds`] about before Dynamic Text sets its sizes: `t` itself, or where its sizes,
@@ -476,8 +609,8 @@ pub(in crate::ai_editing) fn before_fitting(t: &TextObject) -> Cow<'_, TextObjec
 }
 
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
-/// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns or
-/// nothing?
+/// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns,
+/// gradients the data holds or nothing ([`held_color`])?
 fn runs_held(t: &TextObject) -> bool {
     t.runs.iter().all(|r| {
         r.inline.is_none() && !r.text.contains(['\r', '\u{3}']) && held_color(&r.style.fill).is_some() && held_color(&r.style.stroke).is_some()
@@ -488,8 +621,10 @@ fn runs_held(t: &TextObject) -> bool {
 /// after another, and their paragraphs' attributes, a paragraph split between two frames once (a
 /// frame whose text before it doesn't end with a paragraph break continues that paragraph), and
 /// whether a paragraph split between two frames has other attributes in the second (left out:
-/// the story keeps the first's). Each frame's text has the word spacing its layout sets it in
-/// ([`block_spaced`]). Patterns are placed in the document, each by its own frame's matrix.
+/// the story keeps the first's). A thread without characters is one empty paragraph with the
+/// attributes of its first frame, and those of another frame that differ are left out too. Each
+/// frame's text has the word spacing its layout sets it in ([`block_spaced`]). Patterns and gradients
+/// are placed in the document, each by its own frame's matrix.
 fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
     let spaced: Vec<Cow<TextObject>> = texts.iter().map(|t| block_spaced(t)).collect();
     let texts: &[&TextObject] = &spaced.iter().map(AsRef::as_ref).collect::<Vec<_>>();
@@ -500,7 +635,7 @@ fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
     let mut differs = false;
     // Whether the story so far has text, and ends with a paragraph break.
     let (mut started, mut ended) = (false, false);
-    for t in texts.iter().filter(|t| t.runs.iter().any(|r| !r.text.is_empty())) {
+    for t in texts.iter().filter(|t| has_characters(t)) {
         let continues = started && !ended;
         (started, ended) = (true, t.plain_text().ends_with('\n'));
         let own = stored_paras(t);
@@ -511,7 +646,13 @@ fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
         whole.runs.extend(t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| placed_run(r.clone(), t.xf)));
     }
     if whole.runs.is_empty() {
-        whole.runs = texts.first()?.runs.clone();
+        let first: &TextObject = texts.first()?;
+        let paras = first.paragraph_styles();
+        let style = |t: &TextObject| t.runs.first().map(|r| placed_run(r.clone(), t.xf).style);
+        differs = texts.iter().any(|t| style(t) != style(first) || t.paragraph_styles() != paras);
+        whole.runs = first.runs.iter().map(|r| placed_run(r.clone(), first.xf)).collect();
+        whole.set_paragraph_styles(paras);
+        return Some((whole, differs));
     }
     whole.set_paragraph_styles(vectorcraft_text::thread::story_paras(texts, &[]));
     Some((whole, differs))
@@ -542,9 +683,11 @@ pub(super) fn plain(n: &Node) -> bool {
 /// shapes are the ones the wrap objects above it give it now, and each of those objects is written
 /// as itself and read back with the same outline and options ([`wrap_source_held`]), in layers
 /// and groups written as they are ([`plain_containers`]). `styled`: the objects that may be written
-/// with an art style, and `has_style` whether one of them is, asked at most once for each. Empty
-/// when the shapes of the document's area type, or those of the type found here as the reader counts
-/// them, would hold more anchors than the reader copies into them ([`crate::import::MAX_WRAP_WORK`]).
+/// with an art style, and `has_style` whether one of them is, asked at most once for each on the
+/// layers. Empty when the shapes of the area type on the layers, or those of the type found there as
+/// the reader counts them, would hold more anchors than the reader copies into them
+/// ([`crate::import::MAX_WRAP_WORK`]). The type in opacity masks and symbols is added by
+/// [`stored_wraps_held`].
 pub(in crate::ai_editing) fn wraps_held(
     doc: &Document,
     styled: &HashMap<NodeId, Arc<Node>>,
@@ -581,7 +724,62 @@ pub(in crate::ai_editing) fn wraps_held(
     if work > crate::import::MAX_WRAP_WORK {
         held.clear();
     }
+    // The reader takes what the layers leave of its limit for the masks' art and the symbols'.
+    let left = crate::import::MAX_WRAP_WORK.saturating_sub(vectorcraft_doc::text::wrap_work(doc).max(work));
+    stored_wraps_held(doc, left, styled, has_style, &mut held);
     held
+}
+
+/// Adds to `held` the area type of [`wraps_held`] in the art of the opacity masks on `doc`'s layers
+/// and in that of its symbols, whose art the reader lays out in the same way
+/// ([`vectorcraft_doc::text::resolve_symbol_wrap`]). The members of a plain group are the stack. A
+/// symbol written at another size than its art's ([`crate::symbol_guides::definition_xf`]) isn't
+/// looked at, nor are the masks in a symbol's art, whose type is written as outlines. Art past `left`,
+/// with twice its work for the groups the writer can add, and all the art after it hold none.
+fn stored_wraps_held(
+    doc: &Document,
+    mut left: usize,
+    styled: &HashMap<NodeId, Arc<Node>>,
+    has_style: &mut dyn FnMut(&Node) -> bool,
+    held: &mut HashSet<NodeId>,
+) {
+    let mut masks: Vec<&Arc<Node>> = vec![];
+    for layer in &doc.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| masks.extend(n.extras().mask.as_deref().map(|m| &m.art)));
+    }
+    let none = HashMap::new();
+    let symbols = doc.symbols.iter().map(|s| (&s.art, &none, crate::symbol_guides::definition_xf(doc, &s.name) == Affine::IDENTITY));
+    let arts = masks.into_iter().map(|art| (art, styled, true)).chain(symbols);
+    // Type that the reader wraps otherwise somewhere: copies of a mask or a symbol share the ids in its art.
+    let mut lost = vec![];
+    let mut full = false;
+    for (art, styled, own_size) in arts {
+        let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, true).saturating_mul(2);
+        let stack = own_size && matches!(art.kind, NodeKind::Group { clip: false, .. }) && art.extras().wrap.is_none();
+        let rest = left.checked_sub(units);
+        full |= units > 0 && rest.is_none();
+        let Some(rest) = rest.filter(|_| stack && units > 0 && !full) else {
+            art.walk(&mut |n| lost.extend(matches!(&n.kind, NodeKind::Text(t) if !t.wrap.is_empty()).then_some(n.id)));
+            continue;
+        };
+        left = rest;
+        let mut plain_in = HashSet::new();
+        plain_containers(art, false, &mut plain_in);
+        let mut checked: HashMap<NodeId, bool> = HashMap::new();
+        vectorcraft_doc::text::symbol_wrap_sources(art, true, |n, sources, shapes| {
+            let NodeKind::Text(t) = &n.kind else { return };
+            if t.wrap.is_empty() {
+                return;
+            }
+            let mut sure = |s: &Node| *checked.entry(s.id).or_insert_with(|| plain_in.contains(&s.id) && wrap_source_held(s, styled, has_style));
+            if shapes == t.wrap && plain_in.contains(&n.id) && sources.iter().all(|s| sure(s)) {
+                held.insert(n.id);
+            } else {
+                lost.push(n.id);
+            }
+        });
+    }
+    lost.iter().for_each(|id| _ = held.remove(id));
 }
 
 /// Adds to `out` the objects with text wrap options and the text objects in `n` (a top-level layer
@@ -923,6 +1121,39 @@ fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
     held
 }
 
+/// Justification options `j` ([`held_justification`]) as the text document's keys 7 and 17 to 19.
+fn justification_entries(j: &JustificationOptions) -> [(u32, V); 4] {
+    let spacing = |s: [f64; 3]| V::List(s.iter().map(|v| real(v / 100.0)).collect());
+    [(7, real(j.auto_leading / 100.0)), (17, spacing(j.word_spacing)), (18, spacing(j.letter_spacing)), (19, spacing(j.glyph_scaling))]
+}
+
+/// Hyphenation options `h` ([`held_hyphenation`]) at `scale` as the text document's keys 10 to 15.
+fn hyphenation_entries(h: &HyphenationOptions, scale: f64) -> [(u32, V); 6] {
+    [
+        (10, V::Int(i64::from(h.words_longer_than))),
+        (11, V::Int(i64::from(h.after_first))),
+        (12, V::Int(i64::from(h.before_last))),
+        (13, V::Int(i64::from(h.hyphen_limit))),
+        (14, real(h.zone / scale)),
+        (15, V::Bool(h.capitalized)),
+    ]
+}
+
+/// Tab stops `tabs` ([`held_tabs`]) at `scale` as the text document's key 30, each its position and
+/// alignment. An empty list is no stops of the paragraph's own.
+fn tab_entry(tabs: &[TabStop], scale: f64) -> (u32, V) {
+    let stop = |t: &TabStop| {
+        let align = match t.align {
+            TabAlign::Left => 0,
+            TabAlign::Center => 1,
+            TabAlign::Right => 2,
+            TabAlign::Decimal => 3,
+        };
+        dict(vec![(0, real(t.position / scale)), (1, V::Int(align))])
+    };
+    (30, dict(vec![(0, V::List(tabs.iter().map(stop).collect()))]))
+}
+
 /// The tab stops ([`held_tabs`]) of each paragraph style type `t` stores ([`stored_paras`]), and how
 /// many stops its paragraphs have in all. `None` when they are more than `room`: the styles after the
 /// one that passes it are not looked at.
@@ -944,11 +1175,9 @@ fn story_tabs(t: &TextObject, scale: f64, room: usize) -> Option<(Vec<Vec<TabSto
     Some((held, count))
 }
 
-/// Paragraph attributes `p` as the text document's paragraph styles hold them, in the paragraph style
-/// `style_name`: every other attribute at its default, the hyphenation options, justification options
-/// and tab stops that only a paragraph's own attributes hold ([`loses`]) among them. `hangul`: they
-/// are for type with Hangul in it.
-fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>) -> ParaStyle {
+/// Paragraph attributes `p` as the text document holds them at `scale`, in the paragraph style
+/// `style_name`: every other attribute at its default. `hangul`: they are for type with Hangul in it.
+fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>, scale: f64) -> ParaStyle {
     ParaStyle {
         justify: p.justify,
         left_indent: p.left_indent,
@@ -957,11 +1186,15 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>) -> ParaSty
         space_before: p.space_before,
         space_after: p.space_after,
         hyphenate: p.hyphenate,
+        hyphenation: held_hyphenation(&p.hyphenation, scale),
+        justification: if justification_held(&p.justification) { p.justification.clone() } else { held_justification(&p.justification) },
+        tabs: held_tabs(&p.tabs, scale),
         style_name,
         direction: p.direction.filter(|d| *d == ParaDirection::RightToLeft),
-        // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported: it
-        // changes no other script's lines.
-        mojikumi: if p.mojikumi == Mojikumi::LineEndHalf { p.mojikumi } else { ParaStyle::default().mojikumi },
+        // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported, though it
+        // reads back as None: it changes no other script's lines. A custom set isn't held: its
+        // paragraphs have the set it is based on.
+        mojikumi: p.mojikumi,
         kinsoku: p.kinsoku,
         kinsoku_type: p.kinsoku_type,
         burasagari: p.burasagari,
@@ -974,9 +1207,8 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>) -> ParaSty
 }
 
 /// Character attributes `s` as the sheet of a character style holds them, painted `fill` and `stroke`
-/// and in the character style `style_name`: every other attribute at its default. A run holds its
-/// language and all its kerning besides ([`loses`]). `scripts` are the proportions the text settings
-/// hold.
+/// and in the character style `style_name`: every other attribute at its default. A run holds all its
+/// kerning besides ([`loses`]). `scripts` are the proportions the text settings hold.
 fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<String>, scripts: Scripts) -> CharStyle {
     drawn(CharStyle {
         font_family: s.font_family.clone(),
@@ -1015,6 +1247,7 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
         tate_chu_yoko: s.tate_chu_yoko,
         // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
         standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
+        language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
         aki_left: held_aki(s.aki_left),
         aki_right: held_aki(s.aki_right),
         ..CharStyle::default()
@@ -1067,7 +1300,9 @@ fn loses(
             // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
             kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
             optical_kerning: s.optical_kerning,
-            language: s.language.clone().filter(|l| crate::import::dictionary_language_code(l).is_some()),
+            overprint_fill: s.overprint_fill,
+            // Not part of the look, so losing it isn't reported.
+            new_type: s.new_type,
             ..held_char(&s, [unlinked(&s.fill), unlinked(&s.stroke)], style_name, scripts)
         };
         s != held || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
@@ -1086,14 +1321,8 @@ fn loses(
     // Does paragraph style `p`, whatever its text, differ from what the text document holds of it?
     let para_lost = |p: &ParaStyle| {
         let style_name = p.style_name.clone().filter(|name| para_styles.holds(name));
-        let held = ParaStyle {
-            hyphenation: held_hyphenation(&p.hyphenation, scale),
-            justification: if justification_held(&p.justification) { p.justification.clone() } else { held_justification(&p.justification) },
-            tabs: held_tabs(&p.tabs, scale),
-            // Korean Line Break Anywhere is lost only by a paragraph with Hangul in it (`text_lost`).
-            ..held_para(p, false, style_name)
-        };
-        *p != held
+        // Korean Line Break Anywhere is lost only by a paragraph with Hangul in it (`text_lost`).
+        *p != held_para(p, false, style_name, scale)
     };
     let area = AreaOptions::default();
     let text = t.plain_text();
@@ -1434,6 +1663,7 @@ pub(in crate::ai_editing) struct TextMark {
     options: (usize, usize),
     options_dropped: bool,
     kept_tabs: usize,
+    paint_bytes: usize,
 }
 
 /// The text document being written.
@@ -1452,6 +1682,10 @@ pub(in crate::ai_editing) struct TextDoc {
     /// How many times the story of each thread (by its first frame) was taken out again, as the frame
     /// it was written for was left out ([`Self::thread_back`]).
     threads_cut: HashMap<NodeId, u32>,
+    /// The bytes that the paints of the type looked at take of those the reader reads
+    /// ([`crate::import::type_paint_limit`]), each run's counted: type taken out again gives its own
+    /// back ([`Self::take_back`]).
+    pub(super) paint_bytes: usize,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
     /// options ([`without_options`]).
@@ -1481,12 +1715,12 @@ pub(in crate::ai_editing) struct TextDoc {
     block: HashSet<usize>,
     /// The fonts of the styles written so far, as they resolve.
     resolved: ResolvedFonts,
-    /// The swatch links of type's colors, by swatch and tint, and type's patterns, by name and
-    /// placement in the document, looked at so far: the art style that holds each (a style of one
-    /// paint, the color with its swatch or the pattern, which key 5 of a run's paint names), `None`
-    /// for a color whose link the editing data can't hold ([`super::Writer::link_type_paints`]).
-    /// Each symbol's art has its own while it is written, its patterns' placements in the symbol's
-    /// space ([`super::Writer::define_symbol`]).
+    /// The swatch links of type's colors, by swatch and tint, and type's patterns and gradients, by
+    /// name or stops and placement in the document, looked at so far: the art style that holds each
+    /// (a style of one paint, the color with its swatch, the pattern or the gradient, which key 5 of
+    /// a run's paint names), `None` for a color whose link and a gradient the editing data can't hold
+    /// ([`super::Writer::link_type_paints`]). Each symbol's art has its own while it is written, its
+    /// patterns' placements in the symbol's space ([`super::Writer::define_symbol`]).
     pub(super) links: HashMap<LinkKey, Option<String>>,
     /// The document's color mode, whose color model type's colors are written in
     /// ([`ai_ops::in_mode`]).
@@ -1499,7 +1733,7 @@ pub(in crate::ai_editing) struct TextDoc {
     /// The character styles type is written in ([`Self::set_char_styles`]).
     char_sheets: CharSheets,
     /// Points of the document to a point of the canvas: 10 on a large canvas, else 1.
-    canvas_scale: f64,
+    pub(super) canvas_scale: f64,
 }
 
 /// Document Setup's Superscript, Subscript and Small Caps proportions, in percent of the font size.
@@ -1567,31 +1801,45 @@ impl TextDoc {
         self.stories.is_empty() && !self.para_sheets.any() && !self.char_sheets.any()
     }
 
-    /// Has type `t` attributes the text document leaves out ([`loses`])?
+    /// Has type `t`, a story of its own, attributes the text document leaves out ([`loses`]), or
+    /// manual kerning and no character for key 8 of its text to hold it on?
     pub(in crate::ai_editing) fn loses(&mut self, t: &TextObject) -> bool {
+        let kerned = |r: &TextRun| held_kerning(&r.style).is_some();
+        (!has_characters(t) && t.runs.first().is_some_and(kerned)) || self.loses_in_story(t)
+    }
+
+    /// Has type `t`, one of the frames of a story, attributes the text document leaves out
+    /// ([`loses`])?
+    pub(in crate::ai_editing) fn loses_in_story(&mut self, t: &TextObject) -> bool {
         let styles = [&self.char_sheets.sheets, &self.para_sheets.0];
         loses(t, &mut self.resolved, &self.links, self.scripts, styles, self.canvas_scale)
     }
 
-    /// The paints of type whose art styles are still to be looked at: the fills and strokes of
-    /// `texts`' runs that are linked to a swatch or are patterns ([`run_paints`]) and not in
-    /// [`Self::links`] yet, each once.
-    pub(in crate::ai_editing) fn unlooked_links<'t>(&self, texts: &[&'t TextObject]) -> Vec<Cow<'t, Paint>> {
-        let mut seen = HashSet::new();
-        texts.iter().flat_map(|t| run_paints(t)).filter(|p| link_key(p).is_some_and(|k| !self.links.contains_key(&k) && seen.insert(k))).collect()
+    /// The character and the paragraph styles written.
+    fn styles(&self) -> [&Sheets; 2] {
+        [&self.char_sheets.sheets, &self.para_sheets.0]
     }
 
-    /// Has every pattern of `texts`' characters an art style that holds it ([`Self::links`])?
-    pub(in crate::ai_editing) fn patterns_held(&self, texts: &[&TextObject]) -> bool {
-        texts.iter().flat_map(|t| run_paints(t)).all(|p| !matches!(*p, Paint::Pattern { .. }) || self.link(&p).is_some())
+    /// The paints of type whose art styles are still to be looked at: the fills and strokes of
+    /// `texts`' runs that are linked to a swatch or are patterns or gradients ([`run_paints`]) and
+    /// not in [`Self::links`] yet, each once.
+    pub(in crate::ai_editing) fn unlooked_links<'t>(&self, texts: &[&'t TextObject]) -> Vec<Cow<'t, Paint>> {
+        let mut seen = HashSet::new();
+        run_paints(texts).filter(|p| link_key(p).is_some_and(|k| !self.links.contains_key(&k) && seen.insert(k))).collect()
+    }
+
+    /// Has every pattern and gradient of `texts`' characters an art style that holds it
+    /// ([`Self::links`])?
+    pub(in crate::ai_editing) fn places_held(&self, texts: &[&TextObject]) -> bool {
+        run_paints(texts).all(|p| !needs_place(&p) || self.link(&p).is_some())
     }
 
     /// Record the art style `style` that holds the swatch link of colors linked as `p` is, or the
-    /// pattern `p` as placed, or `None` when none does ([`Self::links`]). A pattern without a style is
-    /// looked at again for the next type: whether it can be defined depends on how deep the type is
-    /// and on the room left for its tile's objects.
+    /// pattern or gradient `p` as placed, or `None` when none does ([`Self::links`]). A pattern
+    /// without a style is looked at again for the next type: whether it can be defined depends on how
+    /// deep the type is and on the room left for its tile's objects.
     pub(in crate::ai_editing) fn set_link(&mut self, p: &Paint, style: Option<String>) {
-        if let Some(k) = link_key(p).filter(|k| style.is_some() || matches!(k, LinkKey::Swatch(..))) {
+        if let Some(k) = link_key(p).filter(|k| style.is_some() || !matches!(k, LinkKey::Pattern(..))) {
             self.links.insert(k, style);
         }
     }
@@ -1650,8 +1898,8 @@ impl TextDoc {
         out
     }
 
-    /// The art style that holds the swatch link of `p`, or the pattern `p` as placed in the
-    /// document, if one does.
+    /// The art style that holds the swatch link of `p`, or the pattern or gradient `p` as placed in
+    /// the document, if one does.
     fn link(&self, p: &Paint) -> Option<&str> {
         self.links.get(&link_key(p)?)?.as_deref()
     }
@@ -1723,8 +1971,8 @@ impl TextDoc {
         d.push((13, V::Int(position)));
         d.push((35, V::Int(baseline_direction(st))));
         // The dictionary language, as the reader's `dictionary_language` numbers them. No key is
-        // type without a language of its own: neither the stories' character attributes nor the
-        // sheets of the character styles set one.
+        // type without a language of its own, except where the run's style sets one
+        // ([`char_sheets::unset`]).
         if let Some(code) = st.language.as_deref().and_then(crate::import::dictionary_language_code) {
             d.push((38, V::Int(i64::from(code))));
         }
@@ -1739,8 +1987,8 @@ impl TextDoc {
         let fill = held_color(&st.fill).flatten();
         // A stroke of no width keeps its paint.
         let stroke = held_color(&st.stroke).flatten();
-        // A color linked to a swatch and a pattern name the art style that holds them, the fill's
-        // for a stroke too (the reader's `Texts::with_paints`).
+        // A color linked to a swatch, a pattern and a gradient name the art style that holds them,
+        // the fill's for a stroke too (the reader's `Texts::with_paints`).
         if let Some(c) = &fill {
             d.push((53, paint(&ai_ops::in_mode(*c, self.color_mode), self.link(&st.fill))));
         }
@@ -1748,6 +1996,9 @@ impl TextDoc {
             d.push((54, paint(&ai_ops::in_mode(*c, self.color_mode), self.link(&st.stroke))));
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
+        if st.overprint_fill {
+            d.push((59, V::Bool(true)));
+        }
         if stroke.is_some() {
             // Overprint Stroke, as the reader reads key 60. No key is off, except where the run's
             // style sets one ([`char_sheets::unset`]).
@@ -1792,32 +2043,20 @@ impl TextDoc {
             (5, len(p.space_after)),
         ];
         // The justification options as shares (1.0 is 100%): Auto Leading, then Word Spacing, Letter
-        // Spacing and Glyph Scaling, each `[min, desired, max]`. A paragraph with the defaults
-        // writes none of them, and neither does `[Normal Paragraph Style]`.
+        // Spacing and Glyph Scaling, each `[min, desired, max]`. No keys are the defaults, except
+        // where the paragraph's style sets others ([`para_sheets::unset`]), and so are no hyphenation
+        // options and no tab stops.
         let j = held_justification(&p.justification);
-        let justified = j != JustificationOptions::default();
-        if justified {
-            d.push((7, real(j.auto_leading / 100.0)));
+        if j != JustificationOptions::default() {
+            d.extend(justification_entries(&j));
         }
-        d.push((9, V::Bool(p.hyphenate)));
         // The hyphenation options, for a paragraph with any of its own.
         let h = held_hyphenation(&p.hyphenation, scale);
         if h != HyphenationOptions::default() {
-            d.extend([
-                (10, V::Int(i64::from(h.words_longer_than))),
-                (11, V::Int(i64::from(h.after_first))),
-                (12, V::Int(i64::from(h.before_last))),
-                (13, V::Int(i64::from(h.hyphen_limit))),
-                (14, len(h.zone)),
-                (15, V::Bool(h.capitalized)),
-            ]);
-        }
-        if justified {
-            for (key, spacing) in [(17, j.word_spacing), (18, j.letter_spacing), (19, j.glyph_scaling)] {
-                d.push((key, V::List(spacing.iter().map(|v| real(v / 100.0)).collect())));
-            }
+            d.extend(hyphenation_entries(&h, scale));
         }
         d.extend([
+            (9, V::Bool(p.hyphenate)),
             (23, V::Bool(p.bunri_kinshi)),
             (
                 24,
@@ -1845,32 +2084,23 @@ impl TextDoc {
                 },
             ),
         ]);
-        // The tab stops, each its position and alignment.
-        let stops: Vec<V> = tabs
-            .iter()
-            .map(|t| {
-                let align = match t.align {
-                    TabAlign::Left => 0,
-                    TabAlign::Center => 1,
-                    TabAlign::Right => 2,
-                    TabAlign::Decimal => 3,
-                };
-                dict(vec![(0, len(t.position)), (1, V::Int(align))])
-            })
-            .collect();
-        if !stops.is_empty() {
-            d.push((30, dict(vec![(0, V::List(stops))])));
+        // Without a Mojikumi key the paragraph uses None or the set from its style ([`para_sheets::unset`]).
+        d.extend(para_mojikumi(p).map(|i| (MOJIKUMI, V::Int(i))));
+        if !tabs.is_empty() {
+            d.push(tab_entry(tabs, scale));
         }
         if rtl {
             d.push((33, V::Int(1)));
         }
+        d.sort_by_key(|(k, _)| *k);
         dict(d)
     }
 
     /// The story of type `t`, its patterns placed in the document ([`placed_run`]): its characters,
     /// runs and the frames `frames` (indices into the frame set). `scale`: document points to a unit
-    /// of the text document.
-    fn story(&mut self, t: &TextObject, frames: &[usize], scale: f64) -> usize {
+    /// of the text document. `bare`: without the attributes it can do without ([`drop_options`]), which
+    /// is a loss when it has any.
+    fn story(&mut self, t: &TextObject, frames: &[usize], scale: f64, bare: bool) -> usize {
         let mut text = String::new();
         let mut char_runs = vec![];
         for r in &t.runs {
@@ -1895,22 +2125,24 @@ impl TextDoc {
         text.push('\r');
         match char_runs.last_mut() {
             Some(last) => last.1 += 1,
+            // Without characters, it has the style of the first run, which the reader gives the empty
+            // type. The reader takes manual kerning only from characters.
             None => {
-                let features = self.char_features(&CharStyle::default(), scale);
-                char_runs.push((self.char_sheets.run(None, features), 1));
+                let style = t.runs.first().map(|r| r.style.clone()).unwrap_or_default();
+                self.lost |= held_kerning(&style).is_some();
+                let features = self.char_features(&style, scale);
+                char_runs.push((self.char_sheets.run(style.style_name.as_deref(), features), 1));
             }
         }
-        // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any.
-        let tabs = match story_tabs(t, scale, MAX_DOC_TABS.saturating_sub(self.tab_stops)) {
-            Some((tabs, stops)) => {
-                self.tab_stops += stops;
-                tabs
-            }
-            None => {
-                self.lost = true;
-                vec![]
-            }
-        };
+        // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any:
+        // its paragraphs with stops have those of their styles. A bare one leaves out its own below, and
+        // counts none.
+        let counted = if bare { 0 } else { self.tab_stops };
+        let tabs = story_tabs(t, scale, MAX_DOC_TABS.saturating_sub(counted)).map(|(tabs, stops)| {
+            self.tab_stops += if bare { 0 } else { stops };
+            tabs
+        });
+        self.lost |= tabs.is_none();
         // Each run and paragraph names its style's sheet and keeps what differs from it
         // ([`CharSheets::run`], [`ParaSheets::run`]).
         let run = |features: (u32, V), based_on: (u32, usize), n: usize| {
@@ -1919,7 +2151,7 @@ impl TextDoc {
             dict(vec![(0, dict(vec![(0, dict(sheet))])), (1, V::Int(n as i64))])
         };
         let para_run = |(i, p): (usize, &str)| {
-            let tabs = tabs.get(i).or(tabs.last()).map(Vec::as_slice).unwrap_or_default();
+            let tabs = tabs.as_ref().map(|tabs| tabs.get(i).or(tabs.last()).map(Vec::as_slice).unwrap_or_default());
             let (features, sheet) = self.para_sheets.run(t.para_at(i), tabs, scale);
             run((5, features), (6, sheet), p.chars().count())
         };
@@ -1945,9 +2177,12 @@ impl TextDoc {
         let model = dict(model);
         let view = dict(vec![(0, V::List(frames.iter().map(|f| dict(vec![(0, V::Int(*f as i64))])).collect()))]);
         let story = self.stories.len();
-        self.stories.push(dict(vec![(0, model), (1, view)]));
+        let block = t.dynamic_text && matches!(t.kind, TextKind::Area { .. });
+        let mut written = dict(vec![(0, model), (1, view)]);
+        self.lost |= bare && drop_options(&mut written, block, self.styles());
+        self.stories.push(written);
         // The index may be that of a story taken out.
-        if t.dynamic_text && matches!(t.kind, TextKind::Area { .. }) {
+        if block {
             self.block.insert(story);
         } else {
             self.block.remove(&story);
@@ -2078,7 +2313,7 @@ impl TextDoc {
     /// frame's matrix, or put into its frame or path, and put into its lengths.
     pub(in crate::ai_editing) fn add(&mut self, t: &TextObject, canvas: Affine) -> Option<usize> {
         let mut whole = block_spaced(t);
-        if patterned(t) {
+        if placed_paints(t) {
             whole.to_mut().runs = t.runs.iter().map(|r| placed_run(r.clone(), t.xf)).collect();
         }
         self.place(&whole, &[t], canvas, story_scale(t))
@@ -2112,26 +2347,23 @@ impl TextDoc {
         {
             return Some(story);
         }
-        let bare = without_options(whole);
-        let differs = bare != *whole;
         // The same story again fits only where the others have attributes to lose.
-        if !differs && !self.options_dropped && self.options == (0, 0) {
+        if !self.options_dropped && self.options == (0, 0) && without_options(whole) == *whole {
             return None;
         }
-        let story = self.place_as(&bare, texts, canvas, scale, true)?;
-        self.lost |= differs;
-        Some(story)
+        self.place_as(whole, texts, canvas, scale, true)
     }
 
-    /// [`Self::place`] with every attribute of `whole` the text document holds, or `None`. `drop`: may
-    /// the other stories lose attributes for it ([`Self::fits`])?
+    /// [`Self::place`] with every attribute of `whole` the text document holds, or `None`. `drop`: it is
+    /// without the attributes it can do without, and the other stories may lose theirs for it
+    /// ([`Self::fits`]).
     fn place_as(&mut self, whole: &TextObject, texts: &[&TextObject], canvas: Affine, scale: f64, drop: bool) -> Option<usize> {
         let mark = self.mark();
         if !self.room(whole, texts) {
             return None;
         }
         let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
-        let story = self.story(whole, &frames, scale);
+        let story = self.story(whole, &frames, scale, drop);
         self.fits(mark, drop).then_some(story)
     }
 
@@ -2162,7 +2394,7 @@ impl TextDoc {
         let before = self.options;
         let mut new = (0, 0);
         for (i, story) in self.stories.iter_mut().enumerate().skip(stories) {
-            story_options(story, self.block.contains(&i), &mut |entries, options| {
+            story_options(story, self.block.contains(&i), [&self.char_sheets.sheets, &self.para_sheets.0], &mut |entries, options| {
                 for (k, v) in entries.iter().filter(|(k, _)| options.contains(k)) {
                     let mut out = vec![];
                     let _ = write!(Bytes(&mut out), " /{k} ");
@@ -2202,6 +2434,7 @@ impl TextDoc {
     /// them (`styled`, the style of each such frame); `writable` says which frames are written where
     /// type can be text (every frame of the thread must be), and `wraps_held` which frames with wrap
     /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
+    /// Every frame of a thread of only white space must draw nothing ([`blank_frame`]).
     /// With a frame that has fills, strokes or effects of its own that show, whose drawn look the
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
@@ -2249,7 +2482,8 @@ impl TextDoc {
         let own = !members.iter().all(|n| plain(n));
         // The attributes lost by joining the frames' text.
         let joining = split_differs || kerning_past_reader(&whole.runs);
-        if (own && joining) || !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) {
+        let blank = || texts.iter().all(|t| blank_frame(t));
+        if (own && joining) || !(has_words(&whole) || blank()) {
             return false;
         }
         let before = self.written();
@@ -2263,7 +2497,7 @@ impl TextDoc {
             }
             self.keep_options(story, before);
         }
-        let lost = joining || texts.iter().any(|t| self.loses(t));
+        let lost = joining || texts.iter().any(|t| self.loses_in_story(t));
         self.lost |= lost;
         for (k, i) in thread.iter().enumerate() {
             self.threaded.insert(*i, (story, k));
@@ -2281,6 +2515,7 @@ impl TextDoc {
             options: self.options,
             options_dropped: self.options_dropped,
             kept_tabs: self.kept_tabs,
+            paint_bytes: self.paint_bytes,
         }
     }
 
@@ -2317,6 +2552,7 @@ impl TextDoc {
         (self.options, self.options_dropped) = (m.options, m.options_dropped);
         self.kept.retain(|i| *i < stories);
         self.kept_tabs = m.kept_tabs;
+        self.paint_bytes = m.paint_bytes;
     }
 
     /// Whether the stories lose the attributes they can do without to make room for another.
@@ -2329,7 +2565,7 @@ impl TextDoc {
     fn written_story(&self, i: usize, story: &V) -> V {
         let mut story = clone_v(story);
         if self.options_dropped && !self.kept.contains(&i) {
-            story_options(&mut story, self.block.contains(&i), &mut |entries, options| entries.retain(|(k, _)| !options.contains(k)));
+            drop_options(&mut story, self.block.contains(&i), self.styles());
         }
         story
     }
@@ -2344,7 +2580,9 @@ impl TextDoc {
     /// the document on comment lines, `%AI11_EndTextDocument`. `doc` gives the text settings.
     pub(in crate::ai_editing) fn section(&self, doc: &Document) -> String {
         let mut bytes = vec![];
-        let root: Vec<(u32, V)> = vec![(98, dict(vec![(0, V::Int(i64::from(STREAM_VERSION)))])), (0, self.resources()), (1, self.objects(doc))];
+        let stories: Vec<V> = self.stories.iter().enumerate().map(|(i, story)| self.written_story(i, story)).collect();
+        let root: Vec<(u32, V)> =
+            vec![(98, dict(vec![(0, V::Int(i64::from(STREAM_VERSION)))])), (0, self.resources(&stories)), (1, self.objects(doc, stories))];
         for (i, (k, v)) in root.iter().enumerate() {
             if i > 0 {
                 bytes.push(b' ');
@@ -2365,7 +2603,17 @@ impl TextDoc {
         if self.fonts.is_empty() { Cow::Owned(vec![font_name(&CharStyle::default())]) } else { Cow::Borrowed(&self.fonts) }
     }
 
-    fn resources(&self) -> V {
+    /// Whether a paragraph in the finalized stories or a paragraph style names one of the
+    /// document's Mojikumi sets ([`MOJIKUMI_SETS`]).
+    fn names_mojikumi_set(&self, stories: &[V]) -> bool {
+        let runs = |story: &V| match story.get(&[0, 5, 0]) {
+            Some(V::List(runs)) => runs.iter().any(|run| matches!(run.get(&[0, 0, 5, MOJIKUMI]), Some(V::Int(_)))),
+            _ => false,
+        };
+        self.para_sheets.0.written(MOJIKUMI).any(|v| matches!(v, V::Int(_))) || stories.iter().any(runs)
+    }
+
+    fn resources(&self, stories: &[V]) -> V {
         let mut fonts: Vec<V> = self
             .font_set()
             .iter()
@@ -2384,11 +2632,14 @@ impl TextDoc {
             .collect();
         fonts.push(dict(vec![(99, V::Name("CoolTypeFont")), (0, dict(vec![(0, V::Str(HIDDEN_GLYPH_FONT.into())), (2, V::Int(0))]))]));
         let empty = || set(vec![], false);
+        let named = |name: &str| dict(vec![(0, V::Str(name.into()))]);
+        // The Mojikumi sets, all of them once one is named: an index doesn't depend on which others are.
+        let mojikumi = if self.names_mojikumi_set(stories) { MOJIKUMI_SETS.iter().map(|(_, name)| named(name)).collect() } else { vec![] };
         dict(vec![
             (1, set(fonts, true)),
             (2, empty()),
-            (3, empty()),
-            (4, set(KINSOKU_SETS.iter().map(|name| dict(vec![(0, V::Str((*name).into()))])).collect(), false)),
+            (3, set(mojikumi, false)),
+            (4, set(KINSOKU_SETS.iter().map(|name| named(name)).collect(), false)),
             (5, set(self.char_sheets.resources(), true)),
             (6, set(self.para_sheets.resources(), true)),
             (8, set(self.frames.iter().map(clone_v).collect(), false)),
@@ -2422,7 +2673,7 @@ impl TextDoc {
         Self::para_features(&ParaStyle::default(), &[], 1.0)
     }
 
-    fn objects(&self, doc: &Document) -> V {
+    fn objects(&self, doc: &Document, stories: Vec<V>) -> V {
         let s = &doc.setup;
         let hidden = self.font_set().len() as i64;
         let mapping = V::List(HIDDEN_GLYPHS.iter().map(|(c, g)| dict(vec![(0, V::Str((*c).into())), (1, V::Str((*g).into()))])).collect());
@@ -2450,7 +2701,6 @@ impl TextDoc {
             (16, V::Bool(true)),
             (17, V::Int(0)),
         ]);
-        let stories = self.stories.iter().enumerate().map(|(i, story)| self.written_story(i, story)).collect();
         dict(vec![(0, settings), (1, V::List(stories)), (2, Self::normal_char()), (3, Self::normal_para())])
     }
 }
@@ -2517,10 +2767,82 @@ mod tests {
         doc.set_link(&dots, None);
         doc.set_link(&brand, None);
         assert_eq!(unlooked(&doc), [link_key(&dots).unwrap()]);
-        assert!(!doc.patterns_held(&[&t]));
+        assert!(!doc.places_held(&[&t]));
         doc.set_link(&dots, Some("Style".into()));
         assert!(unlooked(&doc).is_empty());
-        assert!(doc.patterns_held(&[&t]));
+        assert!(doc.places_held(&[&t]));
+    }
+
+    /// Gradients that differ in one setting only hash apart, so many of them are found without
+    /// comparing each with the rest, and equal ones hash alike, a zero of either sign included.
+    #[test]
+    fn gradients_that_differ_in_one_setting_hash_apart() {
+        use std::hash::BuildHasher;
+        use vectorcraft_color::gradient::GradientGeom;
+        use vectorcraft_color::{ContourDirection, ContourGradient, Freeform, FreeformPoint, Gradient, GradientKind, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+        let plain = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Radial, stops)) };
+        let points = |x: f64| Freeform { points: vec![FreeformPoint::new(Point::new(x, 0.0), Color::BLACK)], ..Freeform::default() };
+        let contour = |direction| Some(ContourGradient { distance: 12.0, direction });
+        let at = |g: GradientGeom| GradientPaint { geom: Some(g), ..plain.clone() };
+        let paints = [
+            plain.clone(),
+            GradientPaint { geom: None, ..plain.clone() },
+            at(GradientGeom { start: Point::new(1.0, 0.0), ..geom }),
+            at(GradientGeom { end: Point::new(20.0, 0.0), ..geom }),
+            at(GradientGeom { aspect: 0.5, ..geom }),
+            at(GradientGeom { focal: Some(Point::ZERO), ..geom }),
+            at(GradientGeom { focal: Some(Point::new(2.0, 0.0)), ..geom }),
+            GradientPaint { angle: 45.0, ..plain.clone() },
+            GradientPaint { swatch: Some("Dawn".into()), ..plain.clone() },
+            GradientPaint { freeform: Some(points(1.0)), ..plain.clone() },
+            GradientPaint { freeform: Some(points(2.0)), ..plain.clone() },
+            GradientPaint { contour: contour(ContourDirection::Inward), ..plain.clone() },
+            GradientPaint { contour: contour(ContourDirection::Outward), ..plain.clone() },
+        ];
+        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
+        let hash = |p: &GradientPaint| hasher.hash_one(GradientLink(Box::new(p.clone())));
+        let hashes: HashSet<u64> = paints.iter().map(hash).collect();
+        assert_eq!(hashes.len(), paints.len());
+        let zero = GradientPaint { geom: Some(GradientGeom { focal: Some(Point::ZERO), ..geom }), ..plain.clone() };
+        let minus = Point::new(-0.0, -0.0);
+        let negative = GradientPaint { geom: Some(GradientGeom { start: minus, focal: Some(minus), ..geom }), angle: -0.0, ..plain };
+        assert_eq!(zero, negative);
+        assert_eq!(hash(&zero), hash(&negative));
+    }
+
+    /// Runs with the same gradient in the same place name one style, one with the gradient in
+    /// another place or with another stop another, and an empty run's gradient isn't looked at.
+    #[test]
+    fn a_gradients_style_is_found_by_its_stops_and_place() {
+        use vectorcraft_color::gradient::GradientGeom;
+        use vectorcraft_color::{Gradient, GradientKind, GradientStop};
+        let paint = |end: f64, color: Color| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, color)];
+            let geom = GradientGeom { start: Point::ZERO, end: Point::new(end, 0.0), aspect: 1.0, focal: None };
+            Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }))
+        };
+        let run = |text: &str, fill: Paint| TextRun::new(text, CharStyle { fill, ..CharStyle::default() });
+        let mut t = TextObject::point(Point::new(5.0, 0.0), "", CharStyle::default());
+        t.runs = vec![
+            run("a", paint(10.0, Color::BLACK)),
+            run("b", paint(10.0, Color::BLACK)),
+            run("c", paint(20.0, Color::BLACK)),
+            run("d", paint(10.0, Color::gray(0.5))),
+            run("", paint(30.0, Color::BLACK)),
+        ];
+        let mut doc = TextDoc::default();
+        let unlooked: Vec<Paint> = doc.unlooked_links(&[&t]).into_iter().map(Cow::into_owned).collect();
+        // Placed in the document: the type is 5 to the right.
+        let in_document = |end: f64, color: Color| placed_paint(&paint(end, color), Affine::translate((5.0, 0.0))).into_owned();
+        assert_eq!(unlooked, [in_document(10.0, Color::BLACK), in_document(20.0, Color::BLACK), in_document(10.0, Color::gray(0.5))]);
+        doc.set_link(&unlooked[0], Some("One".into()));
+        doc.set_link(&unlooked[1], None);
+        assert_eq!(doc.link(&unlooked[0]), Some("One"));
+        // A gradient that no style holds is looked at once.
+        assert_eq!(doc.unlooked_links(&[&t]).len(), 1);
+        assert!(!doc.places_held(&[&t]));
     }
 
     /// The path segments of area type's frame count towards the text limit with its text, and so do the
@@ -2728,14 +3050,16 @@ mod tests {
     }
 
     /// A story the text document has no room for with its kerning, language, tab stops, hyphenation
-    /// and justification options is written without them and reported, in one object and in a
-    /// thread; one that just fits keeps them, and one that doesn't fit without them isn't written.
+    /// options, justification options and Mojikumi set is written without them and reported, in one
+    /// object and in a thread. One that just fits keeps them, and one that doesn't fit without them
+    /// isn't written.
     #[test]
     fn a_story_without_room_for_its_options_is_written_without_them() {
         let para = ParaStyle {
             tabs: vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
             hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
             justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            mojikumi: Mojikumi::BetaGumi,
             ..ParaStyle::default()
         };
         let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };
@@ -2761,7 +3085,8 @@ mod tests {
             };
             let ((full, whole_story), (least, bare_story)) = (alone(&frames), alone(&bare));
             assert!(least < full, "{label}: {least} {full}");
-            for (key, held) in [(" /8 <<", true), (" /38 ", true), (" /13 2", true), (" /17 [", true), (" /30 ", true), (" /11 0", false)] {
+            let keys = [(" /8 <<", true), (" /38 ", true), (" /13 2", true), (" /17 [", true), (" /28 ", true), (" /30 ", true), (" /11 0", false)];
+            for (key, held) in keys {
                 assert!(whole_story.contains(key), "{label}: {key} {whole_story}");
                 assert_eq!(bare_story.contains(key), !held, "{label}: {key} {bare_story}");
             }
@@ -2775,6 +3100,27 @@ mod tests {
             assert!(!write(&mut w, &frames), "{label}: no room");
             assert_eq!((w.take_lost(), w.stories.len(), w.frames.len(), w.tab_stops, w.text_bytes), (false, 0, 0, 0, 0), "{label}: no room");
         }
+    }
+
+    /// The document lists the Mojikumi sets when a story it holds names one, not when the only story
+    /// with a set has lost it to make room for another.
+    #[test]
+    fn mojikumi_sets_are_listed_only_where_a_written_story_names_one() {
+        let set = ParaStyle { mojikumi: Mojikumi::BetaGumi, ..ParaStyle::default() };
+        let mut w = TextDoc::default();
+        assert_eq!(w.add(&area(0.0, vec![TextRun::new("a", CharStyle::default())], set), Affine::IDENTITY), Some(0));
+        let listed = |w: &TextDoc| {
+            let stories: Vec<V> = w.stories.iter().enumerate().map(|(i, story)| w.written_story(i, story)).collect();
+            match w.resources(&stories).get(&[3, 0]) {
+                Some(V::List(sets)) => sets.len(),
+                _ => panic!("the resources have a list of Mojikumi sets"),
+            }
+        };
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 6 ")), (7, true));
+        w.options_dropped = true;
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 ")), (0, false));
+        w.kept.insert(0);
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 6 ")), (7, true));
     }
 
     /// The frames of a thread with Dynamic Text (Block) on are written with their word gaps as the
@@ -2808,6 +3154,7 @@ mod tests {
             tabs: vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
             hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
             justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            mojikumi: Mojikumi::BetaGumi,
             ..ParaStyle::default()
         };
         let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };
@@ -2919,6 +3266,132 @@ mod tests {
         assert_eq!((w.add(&first, Affine::IDENTITY), w.take_lost()), (Some(0), true), "it fits without them");
     }
 
+    /// Type in styles with a language, justification and hyphenation options and tab stops loses its own
+    /// to the room of the text document, not the default values it has over its styles': without those
+    /// it would have the styles'. A paragraph and a run with their styles' write none either way.
+    #[test]
+    fn type_without_room_for_its_options_keeps_the_defaults_over_its_styles() {
+        use serde_json::json;
+        use vectorcraft_doc::TextStyleDef;
+        let stop = |position: f64| TabStop { position, align: TabAlign::Right, leader: String::new(), align_on: '.' };
+        let set = ParaStyle {
+            style_name: Some("Body".into()),
+            tabs: vec![stop(30.0)],
+            hyphenation: HyphenationOptions { words_longer_than: 8, after_first: 2, ..HyphenationOptions::default() },
+            justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            ..ParaStyle::default()
+        };
+        let own = ParaStyle {
+            tabs: vec![stop(40.0)],
+            hyphenation: HyphenationOptions { words_longer_than: 9, ..HyphenationOptions::default() },
+            justification: JustificationOptions { auto_leading: 175.0, ..JustificationOptions::default() },
+            ..set.clone()
+        };
+        let plain = ParaStyle { style_name: set.style_name.clone(), ..ParaStyle::default() };
+        let def = |attrs: serde_json::Value| vec![TextStyleDef::new("Body", attrs.as_object().unwrap().clone())];
+        let mut doc = Document::new(400.0, 200.0);
+        doc.char_styles = def(json!({"language": "de"})).into();
+        doc.para_styles = def(json!({"tabs": set.tabs, "hyphenation": set.hyphenation, "justification": set.justification})).into();
+        let styled = || {
+            let mut w = TextDoc::for_document(&doc);
+            w.set_para_styles(&doc, 1.0);
+            w.set_char_styles(&doc);
+            w
+        };
+        let run = |text: &str, language: Option<&str>| {
+            TextRun::new(text, CharStyle { style_name: Some("Body".into()), language: language.map(Into::into), ..CharStyle::default() })
+        };
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.runs = vec![run("a\n", Some("de")), run("b\n", None), run("c", Some("fr"))];
+        t.set_paragraph_styles(vec![set.clone(), plain, own]);
+        // The story, whether it is reported and the values it takes, with room for `room` values.
+        let write = |room: Option<usize>| {
+            let mut w = styled();
+            if let Some(room) = room {
+                w.doc_values = crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - room;
+            }
+            let before = w.doc_values;
+            assert_eq!(w.add(&t, Affine::IDENTITY), Some(0), "{room:?}");
+            (story_text(&w, 0), w.take_lost(), w.doc_values - before)
+        };
+        // The defaults of the second paragraph and run, then what the third ones have of their own.
+        let defaults = ["/38 0 ", "/7 1.2 ", "/10 5 ", "/30 << /0 [ ] >>"];
+        let others = ["/38 2 ", "/7 1.75 ", "/10 9 ", "/0 40.0 "];
+        let counts = |story: &str| (defaults.map(|k| story.matches(k).count()), others.map(|k| story.matches(k).count()));
+        let (whole, lost, full) = write(None);
+        assert_eq!((counts(&whole), lost), (([1; 4], [1; 4]), false), "{whole}");
+        let (bare, lost, least) = write(Some(full - 1));
+        assert!(least < full, "{least} {full}");
+        assert_eq!((counts(&bare), lost), (([1; 4], [0; 4]), true), "{bare}");
+        // The third paragraph has all of its style's hyphenation options, not the default it had for one.
+        assert_eq!([&whole, &bare].map(|story| story.matches("/11 3 ").count()), [2, 1], "{bare}");
+        // The same when it loses them to later type. Type with its styles' options has none to lose.
+        let mut w = styled();
+        assert_eq!(w.add(&t, Affine::IDENTITY), Some(0));
+        w.options_dropped = true;
+        assert_eq!(story_text(&w, 0), bare);
+        let mut linked = TextObject::point(Point::ZERO, "", CharStyle::default());
+        linked.runs = vec![run("a", Some("de"))];
+        linked.set_all_paras(set);
+        assert_eq!((w.add(&linked, Affine::IDENTITY), w.take_lost()), (Some(1), false));
+        assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(2), true));
+    }
+
+    /// A paragraph style without tab stops of its own counts with all of Normal's, as the reader counts
+    /// it, and loses nothing of them, also where their positions are past those read at the style's
+    /// scale: on a large canvas a style can be at the document's size and Normal at the canvas's.
+    #[test]
+    fn styles_with_normals_tab_stops_count_them_at_another_scale() {
+        use crate::import::{MAX_PARA_STYLE_TABS, MAX_TAB_POSITION, MAX_TABS, NORMAL_PARA_STYLE};
+        use serde_json::json;
+        use vectorcraft_doc::TextStyleDef;
+        let def = |name: &str, attrs: serde_json::Value| TextStyleDef::new(name, attrs.as_object().unwrap().clone());
+        let stop = |i: usize| TabStop { position: 2.0 * MAX_TAB_POSITION + i as f64, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+        let stops: Vec<TabStop> = (0..MAX_TABS).map(stop).collect();
+        assert_eq!([10.0, 1.0].map(|scale| held_tabs(&stops, scale).len()), [MAX_TABS, 0]);
+        // Normal's stops and those of the named styles but the last fill the reader's number.
+        let names: Vec<String> = (0..MAX_PARA_STYLE_TABS / MAX_TABS).map(|i| format!("S{i}")).collect();
+        let hyphenation = HyphenationOptions { zone: 2000.0, ..HyphenationOptions::default() };
+        let mut defs = vec![def(NORMAL_PARA_STYLE, json!({"tabs": stops, "hyphenation": hyphenation}))];
+        defs.extend(names.iter().map(|name| def(name, json!({"left_indent": 5.0}))));
+        defs.push(def("No tabs", json!({"tabs": []})));
+        let of = |defs: &[TextStyleDef]| ParaSheets::of(defs, |name| if name == NORMAL_PARA_STYLE { 10.0 } else { 1.0 }, |_| true).0;
+        // Within the number nothing is lost: what a style doesn't set is Normal's, held at its scale.
+        let within = of(&defs[..names.len()]);
+        assert_eq!((within.holds(&names[names.len() - 2]), within.lost), (true, false));
+        let own = of(&[def(NORMAL_PARA_STYLE, json!({})), def("Zone", json!({"hyphenation": hyphenation}))]);
+        assert_eq!((own.holds("Zone"), own.lost), (true, true), "a zone past those read at the style's own scale");
+        let sheets = of(&defs);
+        let left_out: Vec<&str> = defs[1..].iter().map(|d| d.name.as_str()).filter(|name| !sheets.holds(name)).collect();
+        assert_eq!((left_out, sheets.lost), (vec![names[names.len() - 1].as_str()], true));
+    }
+
+    /// Type in no style keeps the values it shares with the Normal styles, and the defaults it has over
+    /// theirs, without a loss, where the stories are written without their options.
+    #[test]
+    fn unstyled_type_without_its_options_keeps_what_the_normal_styles_give() {
+        use serde_json::json;
+        use vectorcraft_doc::TextStyleDef;
+        let def = |name: &str, attrs: serde_json::Value| vec![TextStyleDef::new(name, attrs.as_object().unwrap().clone())];
+        let normal = HyphenationOptions { words_longer_than: 8, after_first: 2, ..HyphenationOptions::default() };
+        let mut doc = Document::new(400.0, 200.0);
+        doc.char_styles = def(crate::import::NORMAL_CHAR_STYLE, json!({"language": "de"})).into();
+        doc.para_styles = def(crate::import::NORMAL_PARA_STYLE, json!({"hyphenation": normal})).into();
+        let german = CharStyle { language: Some("de".into()), ..CharStyle::default() };
+        for (words, lost) in [(8, false), (9, true)] {
+            let mut w = TextDoc::for_document(&doc);
+            w.set_para_styles(&doc, 1.0);
+            w.set_char_styles(&doc);
+            w.options_dropped = true;
+            let mut t = TextObject::point(Point::ZERO, "a", german.clone());
+            let hyphenation = HyphenationOptions { words_longer_than: words, ..HyphenationOptions::default() };
+            t.set_all_paras(ParaStyle { hyphenation, ..ParaStyle::default() });
+            assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(0), lost), "{words}");
+            let story = story_text(&w, 0);
+            assert_eq!(["/38 4 ", "/11 3 "].map(|key| story.contains(key)), [true, !lost], "{words}: {story}");
+        }
+    }
+
     /// Type is taken back past a thread that can't be written as a story, so the story before it has
     /// its options and tab stops again. Past a thread that is written, whose frames name its story,
     /// nothing is taken back.
@@ -2941,9 +3414,12 @@ mod tests {
         assert_eq!(w.add(&first, Affine::IDENTITY), Some(0));
         let (mark, own, counted) = (w.written(), story_text(&w, 0), (w.doc_bytes, w.doc_values, w.tab_stops));
         assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(1), true, 0));
-        let (doc, blank) = frames([" ", "\n"]);
-        assert!(!add_thread(&mut w, &doc, &blank));
-        assert_eq!(w.threaded(blank[0]), None);
+        // White space with a line under it isn't written as a story.
+        let (mut doc, lined) = frames([" ", "\n"]);
+        let NodeKind::Text(t) = &mut doc.node_mut(lined[0]).unwrap().kind else { panic!("the first frame") };
+        t.runs[0].style.underline = true;
+        assert!(!add_thread(&mut w, &doc, &lined));
+        assert_eq!(w.threaded(lined[0]), None);
         w.take_back(mark);
         assert_eq!((w.options_dropped(), w.stories.len(), story_text(&w, 0)), (false, 1, own));
         assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), counted);
@@ -2954,6 +3430,47 @@ mod tests {
         write_thread(&mut w, &doc, &ids);
         w.take_back(mark);
         assert_eq!((w.stories.len(), w.frames.len()), (1, 2));
+    }
+
+    /// A thread without characters has the size, paint and paragraph settings of its first frame, and
+    /// a frame that differs in them, or the first frame's manual kerning, is reported.
+    #[test]
+    fn a_thread_without_characters_has_the_settings_of_its_first_frame() {
+        let frame = |x: f64, size: f64, kerning: Option<f64>, space_after: f64| {
+            let style = CharStyle { size, kerning, ..CharStyle::default() };
+            area(x, vec![TextRun::new("", style)], ParaStyle { space_after, ..ParaStyle::default() })
+        };
+        for (what, second, reported) in [
+            ("alike", frame(100.0, 41.25, None, 61.5), false),
+            ("another size", frame(100.0, 52.75, None, 61.5), true),
+            ("another space after", frame(100.0, 41.25, None, 88.25), true),
+        ] {
+            let (doc, ids) = threaded(vec![frame(0.0, 41.25, None, 61.5), second]);
+            let mut w = TextDoc::default();
+            assert_eq!(write_thread(&mut w, &doc, &ids), reported, "{what}");
+            let text = story_text(&w, 0);
+            let written = ["41.25", "61.5", "52.75", "88.25"].map(|v| text.contains(v));
+            assert_eq!(written, [true, true, false, false], "{what}: {text}");
+        }
+        let (doc, ids) = threaded(vec![frame(0.0, 41.25, Some(-40.0), 61.5), frame(100.0, 41.25, Some(-40.0), 61.5)]);
+        assert!(write_thread(&mut TextDoc::default(), &doc, &ids), "manual kerning is on characters");
+    }
+
+    /// Type without characters is written with its first run's pattern, placed in the document.
+    #[test]
+    fn an_empty_frame_counts_the_pattern_of_its_first_run() {
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let filled = |text: &str, fill: &Paint| TextRun::new(text, CharStyle { fill: fill.clone(), ..CharStyle::default() });
+        let plain = Paint::solid(Color::BLACK);
+        for (what, runs, counted) in [
+            ("empty", vec![filled("", &pattern)], true),
+            ("empty before characters", vec![filled("", &pattern), filled(" ", &plain)], false),
+            ("the second of two empty runs", vec![filled("", &plain), filled("", &pattern)], false),
+        ] {
+            let t = area(0.0, runs, ParaStyle::default());
+            assert_eq!(placed_paints(&t), counted, "{what}");
+            assert_eq!(TextDoc::default().places_held(&[&t]), !counted, "{what}: no style holds the pattern yet");
+        }
     }
 
     /// Area type with Dynamic Text (Block) on that the text document has no room for with its

@@ -5,16 +5,19 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use craft_image_codecs::PngCompression;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
 use vectorcraft_render::DecodeFailures;
 
-use super::{ShadowCache, Which};
+use super::{ShadowCache, Stored, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
-    pub png_compression: PngCompression,
+    pub stored: Stored,
     pub shadow_cache: Option<ShadowCache>,
+    /// The spot inks that the job prints on plates of their own ([`super::spots::Spots::for_plates`]).
+    pub spot_plates: BTreeSet<String>,
+    /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
+    pub mask_definitions: BTreeSet<String>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
@@ -26,6 +29,12 @@ pub(super) struct FlattenReport {
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
+    /// What the distorted Repeaters in the masks and tiles that the flattening bakes may still
+    /// generate.
+    pub repeaters_left: usize,
+    /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
+    /// of a pattern that nothing drawn uses.
+    pub keeps_live: bool,
 }
 
 #[derive(Default)]
@@ -96,8 +105,11 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
-            png_compression: PngCompression::default(),
+            // SVG has no CMYK images.
+            stored: Stored { inks: which == Which::All, ..Default::default() },
             shadow_cache: None,
+            spot_plates: Default::default(),
+            mask_definitions: Default::default(),
             requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],
             own_resolution: Default::default(),
@@ -105,7 +117,31 @@ impl FlattenReport {
             staged_images: vec![],
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
+            repeaters_left: vectorcraft_doc::live::MAX_GENERATED,
+            keeps_live: false,
         }
+    }
+
+    /// Run `make` on the art of the symbol or pattern `name`: as [`Self::in_mask`] when it is one of
+    /// `mask_definitions`. Keep decode losses under the source IDs, since a copy can lose an image
+    /// that the source does not. The source definition reports resolution reductions.
+    pub fn in_definition<T>(&mut self, name: &str, make: impl FnOnce(&mut Self) -> T) -> T {
+        if !self.mask_definitions.contains(name) {
+            return make(self);
+        }
+        let reductions = self.reductions.len();
+        let made = self.in_mask(make);
+        self.reductions.truncate(reductions);
+        made
+    }
+
+    /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
+    /// canvas does.
+    pub fn in_mask<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
+        let spot_plates = std::mem::take(&mut self.spot_plates);
+        let made = make(self);
+        self.spot_plates = spot_plates;
+        made
     }
 
     pub fn track_svg_previews(&mut self, doc: &Document) {
@@ -252,6 +288,32 @@ mod tests {
                 pixels: None,
             })),
         )
+    }
+
+    #[test]
+    fn a_mask_definition_keeps_its_decode_losses_under_the_source_id() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut source = image(72.0);
+        source.id = doc.alloc_id();
+        let NodeKind::Image(im) = &mut source.kind else { panic!("an image") };
+        (im.width, im.height) = (10, 10);
+        doc.images.insert(im.key.clone(), ImageBlob::png(b"\x89PNG\r\n\x1a\n".to_vec()));
+        let mut report = FlattenReport::new(Which::All, &doc);
+        report.mask_definitions.insert("Mask copy".into());
+        report.in_definition("Mask copy", |report| {
+            let before = vectorcraft_render::decode_failures();
+            super::super::render(
+                &mut doc,
+                source.clone(),
+                craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
+                1.0,
+                vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },
+            );
+            report.record_lost(&source, before);
+            report.record(&source, &image(36.0));
+        });
+        assert!(matches!(&report.lost[..], [(id, loss)] if *id == source.id && loss.any()));
+        assert!(report.warnings().is_empty());
     }
 
     #[test]

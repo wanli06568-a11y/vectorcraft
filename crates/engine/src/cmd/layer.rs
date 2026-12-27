@@ -1140,7 +1140,12 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                 for id in &ids {
                     let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
                     // A copied layer's ruler guides are copied with it.
-                    nodes.push(Arc::new(d.reid(&n)));
+                    let mut n = d.reid(&n);
+                    // A copy outside the live object or compound path the row is in has its text wrap.
+                    if let Some(wrap) = d.parent_of(*id).and_then(|from| super::textwrap::wrap_to_take_along(d, *id, from, parent)) {
+                        n.extras_mut().wrap = Some(wrap);
+                    }
+                    nodes.push(Arc::new(n));
                 }
                 nodes
             } else {
@@ -1913,7 +1918,6 @@ mod tests {
                         if !symbol {
                             let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5 + next(60), "height": 5 + next(60)})).unwrap();
                             s.execute("symbol.new", &json!({"name": "Mark", "ids": [r["id"]]})).unwrap();
-                            s.execute("object.delete", &json!({"ids": [r["id"]]})).ok();
                             symbol = true;
                         }
                         s.execute("symbol.place", &json!({"name": "Mark", "x": x, "y": y})).unwrap()["id"].as_u64().unwrap()

@@ -7,16 +7,17 @@
 //! copies don't fit keeps that form.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use vectorcraft_doc::live::{is_drawn_live, own_anchors, replaces_instance, with_copy_room, without_copies};
+use vectorcraft_doc::live::{is_drawn_live, own_anchors, replaces_instance, with_copy_room_of, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{
-    DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, item_effects, needs_bake,
-    needs_own_bake,
+    BLEND_STEPS_LOST, DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT,
+    blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
+use crate::adjust::adjust_noting_images;
 use crate::group::{has_plain_group_paint, paints};
 use crate::reshape::{geometry_makes_copies, is_drawn_image};
 
@@ -175,12 +176,15 @@ fn holds_members(n: &Node) -> bool {
         && !(n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| copies_art(clip)))
 }
 
-/// What the bakes of one document have spent of their limits so far, and how many groups lost their
-/// effects in them ([`super::group_effects_left_out`]).
-struct Spent {
+/// What the bakes of one document have spent of their limits so far, how many groups lost their
+/// effects in them ([`super::group_effects_left_out`]), and which blends were baked key by key
+/// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count.
+pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
+    steps_lost: u64,
+    lost_since: (u64, Vec<NodeId>),
     nested: u64,
     nested_dropped: u64,
     placed: u64,
@@ -188,11 +192,13 @@ struct Spent {
 }
 
 impl Spent {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
+            steps_lost: blend_steps_left_out(),
+            lost_since: (blend_steps_left_out(), vec![]),
             nested: NESTED_NODES.get(),
             nested_dropped: NESTED_DROPPED.get(),
             placed: PLACED_NODES.get(),
@@ -200,10 +206,23 @@ impl Spent {
         }
     }
 
-    fn put_back(&self) {
+    /// What they have spent now, with the blends baked key by key since `before`, which
+    /// [`Self::put_back`] of `before` drops.
+    fn since(before: &Self) -> Self {
+        let kept = before.steps_lost;
+        Self { lost_since: (kept, BLEND_STEPS_LOST.with_borrow(|lost| lost.since(kept))), ..Self::now() }
+    }
+
+    pub(crate) fn put_back(&self) {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
+        BLEND_STEPS_LOST.with_borrow_mut(|lost| {
+            lost.forget_since(self.lost_since.0);
+            self.lost_since.1.iter().for_each(|id| lost.add(*id));
+            // Some of them may no longer have been held.
+            lost.count = self.steps_lost;
+        });
         NESTED_NODES.set(self.nested);
         NESTED_DROPPED.set(self.nested_dropped);
         PLACED_NODES.set(self.placed);
@@ -258,6 +277,50 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
     total
 }
 
+/// Are the copies made in `art`, the art of an opacity mask, counted for that art alone
+/// ([`with_copied_anchor_limit`]), and not with an object around it?
+pub(super) fn counts_alone(art: &Node) -> bool {
+    !INSIDE.get() && COUNTING.with(|c| c.borrow().is_some()) && copies_art(art)
+}
+
+/// The images that a bake has added to a document ([`noting_images`]).
+struct AddedImages {
+    /// Where the document is, to tell it from others that are baked meanwhile. Only compared.
+    doc: *const Document,
+    keys: HashSet<String>,
+}
+
+thread_local! {
+    static ADDED_IMAGES: RefCell<Option<AddedImages>> = const { RefCell::new(None) };
+}
+
+/// `bake` run on `d`, and the keys of the recolored images it added to it ([`adjusted`]).
+fn noting_images<T>(d: &mut Document, bake: impl FnOnce(&mut Document) -> T) -> (T, HashSet<String>) {
+    struct Outer(Option<AddedImages>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            ADDED_IMAGES.set(self.0.take());
+        }
+    }
+    let added = AddedImages { doc: std::ptr::from_ref::<Document>(d), keys: HashSet::new() };
+    let _outer = Outer(ADDED_IMAGES.replace(Some(added)));
+    let out = bake(d);
+    (out, ADDED_IMAGES.take().map(|added| added.keys).unwrap_or_default())
+}
+
+/// `n` recolored by its adjustments in `d` ([`crate::adjust_in_document`]). The images that this adds
+/// are noted for the bake of `d` around it ([`noting_images`]).
+pub(super) fn adjusted(d: &mut Document, n: &Node) -> Option<Node> {
+    let doc = std::ptr::from_ref::<Document>(d);
+    adjust_noting_images(d, n, None, &mut |key| {
+        ADDED_IMAGES.with_borrow_mut(|added| {
+            if let Some(added) = added.as_mut().filter(|added| std::ptr::eq(added.doc, doc)) {
+                added.keys.insert(key.to_owned());
+            }
+        });
+    })
+}
+
 /// `n` baked by `bake` in `d`, with its copies counted, or without them when they don't fit
 /// ([`with_copied_anchor_limit`]).
 pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -> Option<Node>) -> Option<Node> {
@@ -269,24 +332,34 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         return bake(d);
     }
     let _inside = Inside::enter();
-    let Some((object, room)) = counting(|c| {
+    let _masks = FreshMasks::enter();
+    let Some((object, room, limit)) = counting(|c| {
         let object = c.next(n.id);
-        (object, c.room(object))
+        (object, c.room(object), c.limit)
     }) else {
         return bake(d);
     };
-    // The form without copies is baked in a copy of the document.
-    let (mut other, spent) = (d.clone(), Spent::now());
-    let (baked, made) = with_copy_room(room, || bake(d));
+    let (first_id, spent) = (d.peek_next_id(), Spent::now());
+    let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
     if !made.copied && !made.cut {
         counting(|c| c.keep(object, Some(Held::default())));
         return baked;
     }
-    let whole = Spent::now();
+    // The form without copies is baked in the document as it was, which is put back rather than copied
+    // before: a bake only takes ids of it and adds recolored images to it.
+    let (next_id, whole) = (d.peek_next_id(), Spent::since(&spent));
+    let images: BTreeMap<_, _> = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
+    d.take_back_ids(first_id);
     spent.put_back();
-    let plain = without_copies(|| bake(&mut other));
+    let (plain, plain_images) = {
+        let _masks = FreshMasks::enter();
+        noting_images(d, |d| without_copies(|| bake(d)))
+    };
+    // Both are counted with the images of both: a key is made from the content of its image.
+    let whole_images: HashSet<String> = images.keys().cloned().collect();
+    d.images.extend(images);
     let copied = |instances: &HashSet<NodeId>| {
-        let own = written_anchors(&other, plain.as_ref().unwrap_or(n), instances, usize::MAX);
+        let own = written_anchors(d, plain.as_ref().unwrap_or(n), instances, usize::MAX);
         // One anchor past the room tells that they don't fit.
         let most = own.saturating_add(room);
         written_anchors(d, baked.as_ref().unwrap_or(n), instances, most).saturating_sub(own)
@@ -307,10 +380,18 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         }
         c.keep(object, copies);
     });
+    // What the form that is dropped added to the document goes with it.
     if copies.is_none() {
-        *d = other;
+        for key in whole_images.difference(&plain_images) {
+            d.images.remove(key);
+        }
         return plain;
     }
+    for key in plain_images.difference(&whole_images) {
+        d.images.remove(key);
+    }
+    d.take_back_ids(next_id);
+    d.raise_next_id(next_id);
     whole.put_back();
     baked
 }

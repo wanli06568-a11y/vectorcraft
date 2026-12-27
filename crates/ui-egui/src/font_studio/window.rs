@@ -55,8 +55,9 @@ const SAMPLE_LINES: usize = 3;
 pub(crate) struct View {
     /// The tab shown.
     pub(crate) tab: Tab,
-    /// Whether the next frame starts Auto Space and Kern.
-    pub(super) auto_kern: bool,
+    /// The drawings the Auto Space and Kern command was chosen for. A request waits until the window shows its drawing,
+    /// and is dropped when the window or the drawing is closed.
+    pub(super) auto_kern: std::collections::BTreeSet<u64>,
     /// Whether the last frame showed a choice for a font being imported.
     choosing: bool,
     /// Whether the import choices still have to scroll into view.
@@ -124,6 +125,8 @@ pub(super) struct Asked {
     pub(super) add: Option<char>,
     /// Whether to assign the selected glyph artboards.
     pub(super) assign: bool,
+    /// Whether to make characters of the selected art.
+    pub(super) add_art: bool,
     /// What to do with the installed font, and who asked.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<(install::Asked, crate::font_downloads::Caller)>,
@@ -401,6 +404,7 @@ impl Contents<'_> {
                 changed |= text_row(ui, tr("Characters"), &mut s.sequence);
             });
         });
+        self.asked.add_art |= add_art::button(ui, !st.selection.objects.is_empty());
         self.assign_artboards(ui, st);
         if changed {
             self.s.settings_changed();

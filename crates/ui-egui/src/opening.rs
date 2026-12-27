@@ -13,15 +13,18 @@
 //! next page) and Continue in Background (`file.openInBackground`: it goes on, shown in the status
 //! bar). On wasm (no threads) and in unit tests it opens at once ([`available`]).
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
 use vectorcraft_engine::cmd::fileio::{self, ReadFile};
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_engine::{SourceFile, SourceStamp};
+use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::export_progress::Shown;
@@ -52,10 +55,13 @@ pub struct Pending {
 
 /// How far the thread reading a file has got through a PDF's pages: the counts its import
 /// reports as [`vectorcraft_pdf::PAGE_STEP`] steps. The other steps a read reports are not counted.
+/// It also tells while the read waits for the installed fonts.
 #[derive(Debug, Default)]
 pub(crate) struct PageCount {
     done: AtomicU64,
     total: AtomicU64,
+    /// The read waits for the installed fonts' first scan.
+    fonts: Arc<AtomicBool>,
 }
 
 impl PageCount {
@@ -63,6 +69,12 @@ impl PageCount {
     pub(crate) fn counts(&self) -> Option<(u64, u64)> {
         let total = self.total.load(Ordering::Relaxed);
         (total > 0).then(|| (self.done.load(Ordering::Relaxed).min(total), total))
+    }
+
+    /// How the reading thread's lookups treat the installed fonts' first scan: as this thread's do,
+    /// noting while they wait for it.
+    fn font_wait(&self) -> FontWait {
+        FontWait::current().noting(Arc::clone(&self.fonts))
     }
 
     /// The sink that counts the page steps reported on the reading thread into `count`.
@@ -161,6 +173,20 @@ pub struct Opening {
     /// Files picked together, waiting to open one at a time ([`open_queued`]).
     pub queued: Vec<Queued>,
     pub(crate) queued_in_background: bool,
+    /// The stamps of the files being opened, by path, from just before their bytes were read
+    /// ([`note_read`]): a file may wait for its import options before it is decoded.
+    pub(crate) read_stamps: BTreeMap<String, Option<SourceStamp>>,
+}
+
+/// Notes the stamp of the file at `path`, whose bytes are read next to open it: a file replaced
+/// from here on counts as changed ([`ReadFile::read_when`]). A file already being opened, such as one
+/// that waits for its import options, keeps its first stamp, which is no later than any read of it.
+/// The stamps of files that no longer open are dropped.
+pub(crate) fn note_read(app: &mut VectorcraftApp, path: &str) {
+    let mut stamps = std::mem::take(&mut app.opening.read_stamps);
+    stamps.retain(|noted, _| crate::io::being_read(app, noted, None));
+    stamps.entry(path.to_string()).or_insert_with(|| SourceFile::stamp_of(path));
+    app.opening.read_stamps = stamps;
 }
 
 /// A file picked with others that waits for the one before it ([`open_queued`]).
@@ -242,7 +268,7 @@ pub fn long_operation_busy(app: &VectorcraftApp) -> bool {
 /// with `VECTORCRAFT_SYNC_OPEN` set.
 #[cfg(not(test))]
 pub fn available() -> bool {
-    !(cfg!(target_arch = "wasm32") || std::env::var_os("VECTORCRAFT_SYNC_OPEN").is_some())
+    !(cfg!(target_arch = "wasm32") || crate::under_test() || std::env::var_os("VECTORCRAFT_SYNC_OPEN").is_some())
 }
 
 #[cfg(test)]
@@ -276,9 +302,12 @@ fn start_with_then(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>, params:
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
     let open_params = app.session.prefs.with_open_import_choices(&params);
     let scope = ScopeHandle::capture();
+    // Another program may replace the file from its read on, also before the job starts.
+    let stamp = app.opening.read_stamps.get(path).copied().unwrap_or_else(|| SourceFile::stamp_of(path));
     let reading = read_on_job(app, scope.clone(), move || {
         // A profile question Edit › Color Settings asks waits for the UI thread.
         fileio::read_for_open_asking(&name, &bytes, Some(name.clone()), &open_params, update_links, low_res_proxy_eps, true)
+            .map(|file| file.read_when(stamp))
     });
     track(app, path, reading, scope, false, hidden, then)
 }
@@ -305,9 +334,11 @@ fn read_on_job(app: &VectorcraftApp, scope: ScopeHandle, read: impl FnOnce() -> 
     let raised = token.clone();
     let pages = Arc::new(PageCount::default());
     let counted = Arc::clone(&pages);
+    let fonts = pages.font_wait();
     app.jobs().spawn(
         "vectorcraft-open",
         Box::new(move || {
+            let _fonts = fonts.enter();
             let r = scope
                 .run(|| vectorcraft_engine::guard::catch_panic(|| cancel::scope(&raised, Some(PageCount::sink(&counted)), read)))
                 .map_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")), |r| r.map_err(|e| e.to_string()));
@@ -550,6 +581,8 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
         p.token.cancel();
     }
     clear_status(app, cancelled.iter().map(|p| &p.label).chain(placing.iter().map(|c| &c.label)));
+    let read: Vec<&str> = cancelled.iter().map(|p| p.path.as_str()).collect();
+    crate::closed_docs::reads_canceled(app, &read);
     json!({ "cancelled": cancelled.len() + placing.len() + unanswered })
 }
 
@@ -559,7 +592,10 @@ pub(crate) fn cancel_unanswered(app: &mut VectorcraftApp) -> usize {
     let (opening, placing): (Vec<_>, Vec<_>) = std::mem::take(&mut app.opening.converting).into_iter().partition(Converting::opens);
     app.opening.converting = placing;
     clear_status(app, opening.iter().map(|c| &c.label));
-    opening.len() + std::mem::take(&mut app.opening.queued).len() + app.import_opens.cancel_waiting()
+    let asking = app.import_opens.cancel_waiting();
+    let read: Vec<&str> = opening.iter().map(|c| c.path.as_deref()).chain(asking.iter().map(Option::as_deref)).flatten().collect();
+    crate::closed_docs::reads_canceled(app, &read);
+    opening.len() + std::mem::take(&mut app.opening.queued).len() + asking.len()
 }
 
 /// The status bar no longer says that a file with one of the `labels` is opening or converting.
@@ -606,6 +642,12 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
     app.opening.pending.iter().any(|p| !p.hidden) || app.opening.converting.iter().any(|c| !c.hidden)
 }
 
+/// What the progress window says the read of a file does: with `fonts`, it waits for the installed
+/// fonts' first scan.
+pub(crate) fn reading_step(fonts: bool) -> String {
+    if fonts { tl!("Loading fonts…") } else { tl!("Reading the file…") }.to_string()
+}
+
 /// The progress window's entry for the first file being read, or drawing being converted, it
 /// shows.
 pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
@@ -614,10 +656,12 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     if !app.queued_profile_opens.is_empty() || !app.import_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
         return None;
     }
-    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, p.pages.counts()));
+    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, Some(&p.pages)));
     let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started, None));
     let waiting: Vec<_> = pending.chain(converting).collect();
-    let &(label, started, pages) = waiting.first()?;
+    let &(label, started, read) = waiting.first()?;
+    let pages = read.and_then(|p| p.counts());
+    let fonts = read.is_some_and(|p| p.fonts.load(Ordering::Acquire));
     // The files picked with it that wait their turn are counted too.
     let more = waiting.len() - 1 + app.opening.queued.len();
     // A PDF of several pages counts them; any other file shows a moving bar.
@@ -631,7 +675,7 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     };
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(label)),
-        step: tl!("Reading the file…").to_string(),
+        step: reading_step(fonts),
         fraction,
         counts,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
@@ -649,6 +693,19 @@ fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, hid
     use crate::dialogs::profile_mismatch::{OpenRead, open_or_ask_then};
     if let Err(e) = r.and_then(|file| open_or_ask_then(app, file, Some(path.to_string()), OpenRead::Background { hidden }, then)) {
         crate::io::report_open_error(app, &fileio::file_name(path), &e);
+    }
+}
+
+/// Wait until every file being opened has been read, keeping each result for [`poll`].
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn wait_read(app: &mut VectorcraftApp) {
+    for p in &mut app.opening.pending {
+        let (tx, done) = std::sync::mpsc::channel();
+        // A reader that stopped without a result leaves the new channel closed too.
+        if let Ok(r) = p.done.recv() {
+            let _ = tx.send(r);
+        }
+        p.done = done;
     }
 }
 

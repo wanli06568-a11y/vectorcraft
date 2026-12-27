@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::fileio::progress::Progress;
+use vectorcraft_engine::cmd::fileio::{self, progress::Progress};
 use vectorcraft_engine::file_access::ScopeHandle;
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_engine::font_install::Cancel;
@@ -115,7 +115,7 @@ impl Lane {
             if !state.running {
                 return None;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
                 waiting();
             }
@@ -613,7 +613,7 @@ fn start(
             "vectorcraft-save",
             Box::new(move |lane| {
                 let r = scope
-                    .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b))))
+                    .run(|| vectorcraft_engine::guard::catch_panic(|| work(&mut |p: &str, b: &[u8]| write(p, b).inspect(|()| fileio::settle_new(p)))))
                     .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
                 // The app may have quit meanwhile: nothing to hand it to.
                 let _ = tx.send((id, r));
@@ -1041,7 +1041,7 @@ pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Du
         for lookup in awaited.iter() {
             lookup.stop.cancel();
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if awaited.iter().any(|lookup| !lookup.stop.is_cancelled())
             && let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take)
         {
@@ -1066,12 +1066,12 @@ fn wait_awaited(app: &mut VectorcraftApp) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
     /// Runs once with the lane locked, immediately before [`Lane::wait_for`] first blocks, or before
     /// [`wait_awaited_within`] waits for work that writes already.
     /// The hook can signal a held job to proceed.
-    pub(crate) static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
