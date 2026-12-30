@@ -8,7 +8,7 @@ use vectorcraft_doc::arrow::stroke_pieces;
 use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, Node, NodeId, NodeKind};
 
 use crate::distort::{TransformOptions, transform_map, transform_move};
-use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape};
+use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape, transform_from_result, transform_places};
 
 fn transform(params: Value) -> Effect {
     Effect { id: "distort.transform".into(), params, visible: true }
@@ -110,6 +110,82 @@ fn each_copy_scales_its_stroke_once_more() {
     // Without the option the copies keep the original's weight.
     let plain = stroked(json!({"scaleH": 200, "scaleV": 200, "copies": 2}));
     assert!(!has_transform_art(&plain));
+}
+
+/// The map of a Transform effect is found again from the art it drew: about the center, about a
+/// corner of the bounds before it, about bounds with the room of a shadow before it, and mirrored. One
+/// that moves at random or flattens the art has none.
+#[test]
+fn a_transform_is_found_again_from_what_it_drew() {
+    let path = PathData::new(vec![SubPath::polyline(&[Point::new(10.0, 20.0), Point::new(70.0, 30.0), Point::new(25.0, 90.0)], true)]);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 30.0, "y": 0.0, "blur": 5.0, "opacity": 100.0}), visible: true };
+    let cases = [
+        vec![transform(json!({"moveH": 5.0, "moveV": -3.0}))],
+        vec![transform(json!({"rotate": 30.0, "scaleH": 150.0, "scaleV": 60.0, "moveH": 7.0}))],
+        vec![transform(json!({"rotate": 30.0, "scaleH": 150.0, "scaleV": 60.0, "moveH": 7.0, "reference": 0}))],
+        vec![transform(json!({"reflectX": true, "scaleV": 200.0, "reference": 2}))],
+        vec![shadow, transform(json!({"rotate": 45.0, "scaleH": 50.0}))],
+    ];
+    for effects in cases {
+        let at = effects.len() - 1;
+        let params = crate::raster::geometry_params(&effects, &effects[at], None, 0);
+        let (map, _) = transform_map(path.bounds().unwrap(), &params, 0);
+        let drawn = path.transformed(map);
+        let found = transform_from_result(&effects, at, |back| drawn.transformed(back).bounds()).unwrap();
+        let apart = found.as_coeffs().iter().zip(map.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(apart < 1e-9, "{effects:?}: {found:?} for {map:?}");
+    }
+    for params in [json!({"moveH": 5.0, "random": true}), json!({"scaleH": 0.0})] {
+        assert_eq!(transform_from_result(&[transform(params.clone())], 0, |_| path.bounds()), None, "{params}");
+    }
+}
+
+/// The places of an object are where its art draws it, the original first and each copy with its
+/// stroke's weight: about the reference point, and for a second Transform about all that the first draws.
+#[test]
+fn transform_places_are_where_the_art_draws_each_copy() {
+    let first = json!({"scaleH": 50, "rotate": 90, "moveH": 30, "reference": 0, "copies": 2, "strokes": true});
+    let second = json!({"scaleH": 150, "scaleV": 120, "reflectX": true, "copies": 1, "strokes": true});
+    let once = json!({"scaleH": 50, "scaleV": 50, "moveV": 30, "strokes": true});
+    let kept = json!({"scaleH": 50, "scaleV": 50, "moveH": 40, "copies": 3, "objects": false, "strokes": true});
+    // About a corner of the box of art that a placement turned.
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    let turned = json!({"rotate": 45, "scaleH": 50, "reference": 0, "copies": 2, "strokes": true, "referenceMap": [cos, sin, -sin, cos]});
+    for (list, count) in [(vec![first.clone()], 3), (vec![first, second], 6), (vec![once], 1), (vec![kept], 1), (vec![turned], 3)] {
+        let mut n = stroked(json!({}));
+        n.appearance.effects = list.iter().cloned().map(transform).collect();
+        let art = reshape(None, &n, None).unwrap();
+        let in_order = |mut rows: Vec<[f64; 5]>| {
+            rows.sort_by(|a, b| a.iter().zip(b).map(|(a, b)| a.total_cmp(b)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+            rows
+        };
+        // Adding zero makes a negative zero sort as zero.
+        let row = |b: Rect, width: f64| [b.x0, b.y0, b.x1, b.y1, width].map(|v| (v * 1e6).round() / 1e6 + 0.0);
+        let drawn = in_order(leaves(&art).iter().map(|p| row(p.geometric_bounds().unwrap(), stroke_of(p).0)).collect());
+        assert!(transform_places(&n, count - 1).is_none(), "more than are asked for: {list:?}");
+        let places = transform_places(&n, count).unwrap();
+        assert_eq!(places.len(), count, "{list:?}");
+        let placed = in_order(places.iter().map(|(map, by)| row(n.path_data().unwrap().transformed(*map).bounds().unwrap(), 2.0 * by)).collect());
+        assert_eq!(placed, drawn, "{list:?}");
+    }
+}
+
+/// The copies of a group are placed where its Transform only moves them, whether patterns and strokes
+/// go along or not, and nothing is placed where another effect reshapes it.
+#[test]
+fn transform_places_of_a_group_are_known_for_moves() {
+    let places = |effects: Vec<Effect>| {
+        let mut g = Node::group(NodeId(9), vec![std::sync::Arc::new(stroked(json!({})))]);
+        g.appearance.effects = effects;
+        transform_places(&g, 3).map(|p| p.iter().map(|(map, by)| (map.translation().x, map.translation().y, *by)).collect::<Vec<_>>())
+    };
+    for on in [false, true] {
+        let params = json!({"moveH": 3, "moveV": 4, "copies": 2, "patterns": on, "strokes": on});
+        assert_eq!(places(vec![transform(params)]), Some(vec![(0.0, 0.0, 1.0), (3.0, 4.0, 1.0), (6.0, 8.0, 1.0)]), "{on}");
+    }
+    assert_eq!(places(vec![transform(json!({"moveH": 3, "rotate": 10, "copies": 2}))]), None);
+    let twist = Effect { id: "distort.twist".into(), params: json!({"angle": 30}), visible: true };
+    assert_eq!(places(vec![transform(json!({"moveH": 3})), twist]), None);
 }
 
 #[test]

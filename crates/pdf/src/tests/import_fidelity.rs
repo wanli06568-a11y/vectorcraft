@@ -651,12 +651,15 @@ fn blended_mask_art_of_an_earlier_file_opens_apart_from_the_backdrop() {
     }
 }
 
-/// The resources of a page of [`pattern_page`], a cell or a mask: the graphics states of
-/// [`blended_mask`] and `/Half`, which paints at half opacity, and the patterns `/P0`, `/P1` and on, of
-/// which there are `count`, from object `first`.
+/// The resources of a page of [`pattern_page`], a cell, or a mask. `/Half` sets fill and stroke opacity to 0.5,
+/// `/HalfStroke` sets only stroke opacity to 0.5, and `/Apart` turns off text knockout. The resources also include
+/// the blend modes of [`blended_mask`] and `count` patterns starting at object `first`.
 fn pattern_resources(first: usize, count: usize) -> String {
     let patterns: String = (0..count).map(|i| format!("/P{i} {} 0 R ", first + i)).collect();
-    format!("/ExtGState << {}/Half << /ca 0.5 /CA 0.5 >> >> /Pattern << {patterns} >>", blend_modes())
+    format!(
+        "/ExtGState << {}/Half << /ca 0.5 /CA 0.5 >> /HalfStroke << /CA 0.5 >> /Apart << /TK false >> >> /Pattern << {patterns} >>",
+        blend_modes()
+    )
 }
 
 /// The tiling patterns that draw `cells`, one after another from object `first`, with a tile of 20 × 20
@@ -1259,6 +1262,27 @@ fn a_see_through_stroke_replaces_the_fill_of_its_operator_in_nested_art() {
     assert_colors(&d, &[(25, half_blue), (30, half_blue), (45, half_red)], "a type 3 glyph");
 }
 
+/// An opaque stroke drawn after a see-through fill of the same path in a knockout group is an object of its
+/// own over earlier art of the group, which it replaces whole. Without such art the two are one object.
+#[test]
+fn an_opaque_stroke_after_a_see_through_fill_replaces_the_art_below_it_in_a_knockout_group() {
+    let x = first_extra(1);
+    let square = "40 40 20 20 re";
+    let clipped = format!("0 1 0 rg 0 0 100 100 re f q 0 0 m 100 0 l 100 100 l 0 90 l h W n /Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S Q");
+    for (art, together, page) in [
+        (format!("/Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S"), 1, [255; 3]),
+        (format!("0 1 0 rg 0 0 100 100 re f /Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S"), 0, [0, 255, 0]),
+        (clipped, 0, [0, 255, 0]),
+    ] {
+        let dict =
+            format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << {TWO_OPACITIES} >>");
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&stream(&dict, &art)]));
+        let both = all(&d).iter().filter(|n| n.appearance.items.len() == 2).count();
+        assert_eq!(both, together, "{art}");
+        assert_colors(&d, &[(20, page), (37, [0, 0, 255]), (43, [0, 0, 255]), (50, [255, 128, 128])], &art);
+    }
+}
+
 /// A fill and a stroke of one path that blend with each other in an isolated group come in as one path that
 /// isolates its blending. Both keep their blend mode, also when the fill is a pattern whose cell blends.
 #[test]
@@ -1371,14 +1395,44 @@ fn a_text_object_and_a_type3_glyph_under_a_soft_mask_are_masked_once() {
     assert_eq!(painted_under_masks(&squares), [2]);
 }
 
+/// With text knockout off, each glyph is an element of its own (ISO 32000-1, 9.3.8), so a line of type over
+/// another one has its own soft mask, also in one text object. The fill and the stroke of one operator are
+/// one element all the same (11.7.4.4), and those of two operators are two.
+#[test]
+fn overlapping_lines_of_type_with_text_knockout_off_have_a_soft_mask_each() {
+    for (show, masks) in [
+        ("(HH) Tj 0 -8 Td (HH) Tj", 2),
+        ("(HH) Tj 0 -30 Td (HH) Tj", 1),
+        // The kerning goes back 26.88 of the 28.88 pt that the two letters advance.
+        ("[(HH) 1344 (HH)] TJ", 2),
+        ("2 Tr [(HH) 1344 (HH)] TJ", 2),
+        ("/Half gs 2 Tr (HH) Tj", 1),
+        // The second letter's stroke moves to a separate line and shares a mask with its fill.
+        ("2 Tr (H) Tj /HalfStroke gs (H) Tj", 1),
+        ("/Half gs 2 Tr (HH) Tj 0 -8 Td (HH) Tj", 2),
+        ("/Half gs (HH) Tj 1 Tr 1 0 0 1 10 50 Tm (HH) Tj", 2),
+    ] {
+        let content = format!("/Apart gs BT /F1 20 Tf 10 50 Td {show} ET");
+        assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, &content, &[]))).len(), masks, "{content}");
+    }
+    // The fill of the second letter is on a line with a letter shown with text knockout on.
+    let mixed = "/Half gs BT /F1 20 Tf 10 50 Td (H) Tj /Apart gs 2 Tr (H) Tj ET";
+    assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, mixed, &[]))).len(), 1, "{mixed}");
+}
+
 /// The letter A of a type 3 font whose glyph draws `art`, with the graphics state `state`: a gray soft mask
 /// (`/Soft`), one that is an opacity of 0.5 (`/Alpha`) or a blend mode (`/Multiply`).
 fn type3_glyph(state: &str, art: &str) -> Document {
+    type3_procedure(state, &format!("1000 0 d0 {art}"))
+}
+
+/// [`type3_glyph`] with the whole glyph procedure.
+fn type3_procedure(state: &str, procedure: &str) -> Document {
     let g = first_extra(1);
     let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>";
     let gray = stream(form, HALF_MASK);
     let half = stream(&format!("{form} /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>"), "/Half gs 0 0 100 100 re f");
-    let glyph = stream("", &format!("1000 0 d0 {art}"));
+    let glyph = stream("", procedure);
     let font = format!(
         "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
          /Resources << /ExtGState << /Half << /ca 0.5 /CA 0.5 >> >> >> /CharProcs << /A {} 0 R >> \
@@ -1393,6 +1447,19 @@ fn type3_glyph(state: &str, art: &str) -> Document {
     );
     let bytes = one_page(&format!("{state} gs BT /T3 40 Tf 20 20 Td (A) Tj ET"), &resources, &[&gray, &half, &glyph, &font]);
     open_with(&bytes, |o| o.text_as = TextAs::Outlines).document
+}
+
+/// What an uncolored type 3 glyph fills after a path that it fills and strokes keeps the blend mode of the text.
+#[test]
+fn an_uncolored_type3_glyph_keeps_the_blend_mode_after_a_fill_and_stroke() {
+    // Cyan type multiplied with the yellow of the page is green.
+    let page = "1 1 0 rg 0 0 100 100 re f 0 1 1 rg /Multiply";
+    let glyph = "1000 0 0 0 1000 1000 d1 80 w 100 100 300 400 re B 600 100 300 400 re f";
+    let drawn = vectorcraft_testkit::raster::render_artboard(&type3_procedure(page, glyph));
+    for x in [30, 50] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, x, 68, [0, 255, 0], 4);
+    }
+    vectorcraft_testkit::raster::assert_rgb(&drawn, 40, 68, [255, 255, 0], 4);
 }
 
 /// A fill and a stroke of one path stay one object with one opacity or blend mode in a type 3 glyph, which
