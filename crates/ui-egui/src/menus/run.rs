@@ -424,6 +424,9 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.exportForScreens" => io::export_for_screens(app, p.clone()),
         "file.export.png" if s("path").is_none() => {
+            if let Err(e) = io::export::check_loss_answer(app, p, id, true) {
+                return Some(Err(e));
+            }
             let mut params = if p.is_object() { p.clone() } else { json!({}) };
             io::target_path(app, None, "png", move |app, path| {
                 let f = vectorcraft_engine::cmd::fileio::format("png").ok_or("no PNG encoder")?;
@@ -1044,7 +1047,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.switchSelectionTools" => {
             if app.session.prefs.keep_drawing_tool_during_selection_hold
                 && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
-                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
+                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods_for(app, ctx), true)
             {
                 app.canvas.hover_cursor = None;
                 return Some(Ok(json!({"tool": tool})));
@@ -1107,7 +1110,7 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if !known(&cmd) && app.session.plugins_loading() && vectorcraft_engine::cmd::plugin::is_command_id(&cmd) {
         app.session.finish_plugin_loads();
     }
-    if !known(&cmd) {
+    if !known(&cmd) && !crate::panels::in_panel_menu(app, &cmd) {
         return Err(format!("unknown command `{cmd}`"));
     }
     // A plug-in command with parameters, given none or only `ids`, opens its own dialog: the manifest's rows at their
@@ -1381,6 +1384,9 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
 
         "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
         "file.exportAs" if s("path").is_none() => {
+            if let Err(e) = io::export::check_loss_answer(app, p, id, true) {
+                return Some(Err(e));
+            }
             if p.get("useArtboards").is_some_and(|v| !v.is_boolean()) {
                 return Some(Err("`useArtboards` must be true or false".into()));
             }
@@ -1524,7 +1530,7 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "print.printerSetup" => {
             let printer = s("printer").filter(|n| !n.is_empty());
             match app.services.print.as_mut() {
-                Some(service) => service.setup(printer.as_deref()).map(|_| Value::Null),
+                Some(service) => service.setup(printer.as_deref()).map(|sheet| crate::print::sheet_json(&sheet)),
                 None => Err("printing isn't available here".into()),
             }
         }

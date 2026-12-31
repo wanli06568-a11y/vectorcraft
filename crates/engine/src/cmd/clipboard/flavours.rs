@@ -464,6 +464,12 @@ impl Clipboard {
         Some(lines.join("\n"))
     }
 
+    /// [`Self::text`] as plain text goes to other apps: a forced line break (U+2028), which many of
+    /// them don't show as one, is a line feed.
+    pub fn plain_text(&self) -> Option<String> {
+        self.text().map(|text| text.replace('\u{2028}', "\n"))
+    }
+
     /// The bytes of [`Self::text`], counted without making the text.
     pub(crate) fn text_len(&self) -> Option<usize> {
         let nodes = &self.nodes;
@@ -586,8 +592,10 @@ impl Clipboard {
         b.y1 = b.y1.max(b.y0 + 1.0);
         // Use the exact swatches checked above. A new document's default swatch
         // with the same name must not hide a copied spot ink.
-        let doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
-        vectorcraft_eps::export_legacy_ai(&doc, &Default::default()).inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
+        let mut doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
+        doc.spot_use_lab = self.source_settings.spot_use_lab;
+        let made = self.as_copied(|| vectorcraft_eps::export_legacy_ai(&doc, &Default::default()));
+        made.inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
     }
 
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
@@ -681,7 +689,7 @@ impl Clipboard {
         };
         let text = |made: Option<Svg>| split(made.map(|(text, notes)| (text.into_bytes(), notes)));
         match mime {
-            TEXT => text(self.text().map(|text| (text, vec![])).or_else(|| svg().filter(|(svg, _)| goes_as_text(svg)))),
+            TEXT => text(self.plain_text().map(|text| (text, vec![])).or_else(|| svg().filter(|(svg, _)| goes_as_text(svg)))),
             SVG => text(svg()),
             AICB => MadeFlavour { data: self.legacy_paths(), ..MadeFlavour::default() },
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
@@ -775,8 +783,9 @@ impl Session {
         };
         if let Some(b) = clip.bounds() {
             let xf = Affine::translate(center - b.center());
+            let mut masks = vectorcraft_doc::TransformedMasks::default();
             for n in &mut clip.nodes {
-                vectorcraft_doc::pattern::place_art(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+                vectorcraft_doc::pattern::place_art_with(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() }, &mut masks);
             }
         }
         let count = clip.nodes.len();
@@ -1341,6 +1350,16 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
     Ok(json!({ "count": count, "warnings": loaded.warnings }))
 }
 
+/// Hides the objects directly in each hidden layer of `doc`, for the clipboard, which leaves the layers
+/// out.
+pub(super) fn hide_objects_of_hidden_layers(doc: &mut Document) {
+    for layer in doc.layers.iter_mut().filter(|l| !l.visible) {
+        for object in Arc::make_mut(layer).children_mut().into_iter().flatten() {
+            Arc::make_mut(object).visible = false;
+        }
+    }
+}
+
 /// Every object of `loaded`, a file read as `document.open` reads it (command `cmd`) when the fonts
 /// had count `fonts`. The layers and the perspective grid are left out: the objects of a layer with
 /// a look of its own come in one group with that look ([`group_styled_layers`]), those of a hidden
@@ -1353,11 +1372,7 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
             loaded.warnings.push(note);
         }
     }
-    for layer in loaded.doc.layers.iter_mut().filter(|l| !l.visible) {
-        for object in std::sync::Arc::make_mut(layer).children_mut().into_iter().flatten() {
-            std::sync::Arc::make_mut(object).visible = false;
-        }
-    }
+    hide_objects_of_hidden_layers(&mut loaded.doc);
     let mut clip = Clipboard::from_document(&loaded.doc);
     leave_planes(&mut clip.nodes);
     if clip.is_empty() {

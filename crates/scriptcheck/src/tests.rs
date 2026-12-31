@@ -259,8 +259,72 @@ fn modules_are_not_scripts() {
         assert_eq!(r.kind, Kind::Module, "{src}");
         assert!(r.features.is_empty() && r.problems.is_empty() && r.needs.is_empty(), "{r:?}");
     }
+    for src in [
+        "import Acme",
+        "import Acme, { b } from 'acme';",
+        "export",
+        "export async function f() {}",
+        "export default a;",
+        "export let a = 1;",
+        "export let\na;",
+        "export let [a] = b;",
+        "export let {a} = b;",
+    ] {
+        assert_eq!(report(src).kind, Kind::Module, "{src}");
+    }
     let r = report("var o = { import: 1 };\no.export(2);\nimport('x');\nexport.y = 3;\n");
     assert_eq!(r.kind, Kind::Script);
+}
+
+/// The statements that share names between script engines leave a file a script.
+#[test]
+fn a_script_that_shares_names_between_engines_is_a_script() {
+    for src in [
+        "export random, libVersion;\nvar a = 1;",
+        "export random\nvar a = 1;",
+        "export random",
+        "export async;",
+        "export let;",
+        "export let, a;",
+        "export let",
+        "import library.random, library.libVersion;",
+        "import library.*",
+        "import library.random\nrandom(2);",
+        "import BridgeTalk.version, app.name;",
+        "import File.openDialog, ExternalObject.*, library.BridgeTalk;",
+        "export BridgeTalk, ExternalObject, app;",
+        "function collect() { import File.openDialog; export BridgeTalk, ExternalObject; }",
+        "export File\n[1].map(function (n) { return n; });",
+        "import if.value;",
+        "export \\u0064efault;",
+        "export /* name */ l\\u0065t\na;",
+        "export let\nvar a = 1;",
+        "export let\nexport a;",
+    ] {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert!(r.problems.is_empty() && r.features.is_empty() && r.needs.is_empty(), "{src}: {r:?}");
+    }
+    // The engine line counts by itself, and the statement after it adds nothing.
+    let (named, plain) = (report("#engine library\nexport random;"), report("#engine library\nvar a = 1;"));
+    assert_eq!((named.kind, named.problems.len()), (Kind::Script, 0), "{named:?}");
+    assert_eq!((named.features, named.needs), (plain.features, plain.needs));
+    // An unfinished statement in a function makes no module, so the bracket is reported.
+    for src in ["function f(){ import", "function f(){ import Acme", "function f(){ export"] {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert_eq!(r.problems.iter().map(|p| p.code).collect::<Vec<_>>(), [crate::report::UNCLOSED_BRACKET], "{src}");
+    }
+    let expected = report("\nFile.openDialog();");
+    for src in
+        ["import File.openDialog, File.*;\nFile.openDialog();", "export BridgeTalk, File\nFile.openDialog();", "import File.*\nFile.openDialog();"]
+    {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert_eq!(r.features, expected.features, "{src}");
+        assert_eq!(r.needs, expected.needs, "{src}");
+        assert_eq!(feature(&r, "file.dialog").unwrap().lines, [2], "{src}");
+    }
 }
 
 #[test]
@@ -1881,6 +1945,35 @@ fn a_variable_read_just_before_a_function_body_closes_ends_the_own_save_as() {
         ));
         assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 7][..]), "{read}");
     }
+}
+
+/// Each script writes a file on the line given, by a receiver found in another way.
+#[test]
+fn writes_are_found_through_each_form_of_receiver() {
+    let cases: [(&str, usize); _] = [
+        ("var f = new File(p), d = {saveAs: function () {}};\nthis.d['saveAs'] = app.activeDocument.saveAs;\nd.saveAs(f);\n", 3),
+        ("var f = new File(p), d;\nchoose();\nd.exportVariables(f);\nfunction choose() { d = app.activeDocument; }\n", 3),
+        ("var o = new PrintOptions(); o.jobOptions.file = new File(p);\napp['documents'].Draft.print(o);\n", 2),
+        ("var f = new File(p);\nfunction save(d) { d = app.activeDocument;\nd.saveAs(f); }\nsave();\n", 3),
+        ("var f = new File(p), d = app.activeDocument, o = {};\nif (d in o) {}\nd.saveAs(f);\n", 3),
+        ("var f = new File(p), d = app.activeDocument;\nfor (var i = 0; i < 2; i++) {\nd.saveAs(f);\nd = app.documents[i]; }\n", 3),
+        ("var f = new File(p), d = {saveAs: function () {}};\nfunction own(d) { d.saveAs(f); }\nown(app.activeDocument);\n", 2),
+        ("var f = new File(p), a = app;\na.documents[0].saveAs(f);\n", 2),
+    ];
+    for (source, line) in cases {
+        let r = report(source);
+        let lines = feature(&r, "file.write").map_or(&[][..], |f| f.lines.as_slice());
+        assert!(lines.contains(&line), "{source}: {lines:?}");
+    }
+}
+
+/// A file made in the call itself is read by `app.open`, and a length read in brackets is no document.
+#[test]
+fn an_inline_file_is_read_and_a_length_in_brackets_is_no_document() {
+    let r = report("app.open(new File(p));\n");
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[1][..]));
+    let r = report("var o = new PrintOptions(); o.jobOptions.file = new File(p);\napp['documents'][('length')].print(o);\n");
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), None);
 }
 
 /// `$.global.local.saveAs = …` in a function whose parameter is named `local` replaces the global

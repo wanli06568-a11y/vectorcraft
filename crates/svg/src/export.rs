@@ -27,6 +27,7 @@ use craft_svg::write::SvgWriter;
 use crate::css::{self, Props, blend_css, css_string};
 
 mod drawn;
+mod filter_box;
 mod glow;
 mod images;
 mod nodes;
@@ -39,7 +40,7 @@ mod variables;
 pub(crate) use glow::GLOW_OVER_ART;
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 pub(crate) use outlined::{FEATHER, GLOW, OUTLINED, outlined_as};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
@@ -59,7 +60,9 @@ enum StrokeSpace {
     Text,
 }
 
-const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
+/// Stands for the prefix of Unique ids until it is known. It is replaced wherever it is in the file,
+/// so it is a string that no name, class or text of a drawing holds by chance.
+const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_8c1f5e0b27d94a63_-";
 
 /// The source used by an emitted SVG image.
 pub enum ImageSource<'a> {
@@ -78,25 +81,28 @@ pub fn source_path_data(path: &PathData) -> String {
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
     let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (mut out, fallback) =
-        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe).0));
+        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe, None).0));
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
     }
     out
 }
 
-pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions) -> crate::source::Projection {
+/// `doc` as SVG Source with `opts`, and whether objects were left out because it passed `limit` bytes.
+pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions, limit: Option<usize>) -> (crate::source::Projection, bool) {
     let _lent = FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let (output, assigned_ids) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, None));
-    crate::source::Projection { source: output.svg, assigned_ids }
+    let (output, assigned_ids, stopped) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, None, limit));
+    (crate::source::Projection { source: output.svg, assigned_ids }, stopped)
 }
 
+/// The file, the ids its objects got, and whether it stopped at `limit` bytes ([`write`]).
 fn export_scoped(
     doc: &Document,
     opts: &ExportOptions,
     native: Option<&[u8]>,
     observe: Option<&ImageSourceObserver<'_>>,
-) -> (Output, HashMap<NodeId, String>) {
+    limit: Option<usize>,
+) -> (Output, HashMap<NodeId, String>, bool) {
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
@@ -113,7 +119,10 @@ fn export_scoped(
     let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe);
+    let (mut out, ids, stopped) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe, limit);
+    if stopped {
+        return (out, ids, stopped);
+    }
     if unique {
         let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
         out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
@@ -125,7 +134,7 @@ fn export_scoped(
     if (unique || knockouts.is_some()) && opts.preserve_editing && native.is_some() {
         update_editing_hash(&mut out.svg);
     }
-    (out, ids)
+    (out, ids, false)
 }
 
 /// The XML of `svg`, an exported file. (However deep its elements nest: import may read them deeper
@@ -212,7 +221,8 @@ fn physical_num(v: f64) -> String {
 }
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
-/// ids starting with `id_prefix`. `source` is the document before its effects were baked.
+/// ids starting with `id_prefix`. `source` is the document before its effects were baked. No object is
+/// written once the file has more than `limit` bytes; the answer's last value says whether that happened.
 fn write(
     doc: &Document,
     source: &Document,
@@ -220,7 +230,8 @@ fn write(
     native: Option<&[u8]>,
     id_prefix: &str,
     observe_image: Option<&ImageSourceObserver<'_>>,
-) -> (Output, HashMap<NodeId, String>) {
+    limit: Option<usize>,
+) -> (Output, HashMap<NodeId, String>, bool) {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -248,6 +259,8 @@ fn write(
         names: HashMap::new(),
         depth: 1,
         patterns: HashMap::new(),
+        period_room: Default::default(),
+        period_copies: Default::default(),
         gradients: HashMap::new(),
         pattern_nest: 0,
         pattern_reach: 0,
@@ -266,6 +279,7 @@ fn write(
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
+        clip_regions: Default::default(),
         changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
@@ -282,7 +296,11 @@ fn write(
         art_reach: HashMap::new(),
         warnings: vec![],
         setting_notes: vec![],
+        written_type: crate::WrittenType::default(),
+        outlined_type: false,
         id_prefix,
+        limit,
+        stopped: false,
         linked: Vec::new(),
         observe_image,
         instance_xf: Affine::IDENTITY,
@@ -313,6 +331,8 @@ fn write(
         images: ImageLog::default(),
         colorized: HashMap::new(),
         layer_nest: 0,
+        wrapped_layer: None,
+        guide_marks: HashMap::new(),
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
@@ -322,6 +342,7 @@ fn write(
         noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
+    w.assign_guide_marks();
     w.assign_bound_ids(source);
     // Page Isolated Blending / Page Knockout Group: the page content is one isolated group.
     let page_group = doc.page_isolate || doc.page_knockout;
@@ -468,7 +489,8 @@ fn write(
     out.push_str("</svg>");
     out.push_str(nl);
     w.warn_converted_colors();
-    (Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }, w.names)
+    let output = Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type, encoding };
+    (output, w.names, w.stopped)
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
@@ -766,6 +788,10 @@ struct Writer<'a> {
     depth: usize,
     /// `<pattern>` defs by pattern name + placement.
     patterns: HashMap<String, Vec<WrittenPattern>>,
+    /// What the `<pattern>` defs that count ([`Self::period_copies`]) may still hold.
+    period_room: std::cell::RefCell<paint::PeriodRoom>,
+    /// How many copies of its art the def of each pattern holds.
+    period_copies: vectorcraft_effects::PeriodCopies,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     /// Pattern tiles being written inside one another.
@@ -797,7 +823,7 @@ struct Writer<'a> {
     /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
     /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
     wrapped: bool,
-    /// Whether the object being written is hidden or a guide, or in one that is. The art of a shared
+    /// Whether the object being written is hidden, a guide or at 0% opacity, or in one that is. The art of a shared
     /// definition starts as visible ([`Writer::shared_art`]).
     hidden: bool,
     /// While the art of a shared definition is written: whether the definition paints nothing below
@@ -812,6 +838,8 @@ struct Writer<'a> {
     /// What [`Writer::blends_of`] found in each container, by address and whether all brush tiles
     /// count. The container is kept with the result to preserve its address.
     blends_inside: std::cell::RefCell<HashMap<(usize, bool), ContainerBlends>>,
+    /// Which groups of clipping pieces have a region to clip to.
+    clip_regions: ClipRegions,
     /// Whether blend detection is visiting members whose stroke paths can differ when drawn.
     changed_paths: std::cell::Cell<bool>,
     /// What [`Writer::art_blends`] found in the art of each symbol it looked at, with the overrides on
@@ -851,8 +879,16 @@ struct Writer<'a> {
     warnings: Vec<String>,
     /// Notes on how the options were applied (once each).
     setting_notes: Vec<String>,
+    /// How the type was written so far.
+    written_type: crate::WrittenType,
+    /// Whether the characters of the type object being written became outlines.
+    outlined_type: bool,
     /// Prepended to every id and class name ([`ObjectIds::Unique`]).
     id_prefix: &'a str,
+    /// No object is written once the file has more bytes than this.
+    limit: Option<usize>,
+    /// Whether an object was left out at `limit`.
+    stopped: bool,
     /// Image files the SVG links to ([`ImageMode::Link`]).
     linked: Vec<LinkedImage>,
     observe_image: Option<&'a ImageSourceObserver<'a>>,
@@ -926,6 +962,11 @@ struct Writer<'a> {
     colorized: HashMap<ColorizedKey, (ImageTag, bool)>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,
+    /// The layer whose identity is being written inside a mask or filter.
+    wrapped_layer: Option<NodeId>,
+    /// The layers that hold saved ruler guides and have no name of their own in the file, each with the
+    /// number that marks it ([`crate::import::GUIDE_LAYER`]).
+    guide_marks: HashMap<NodeId, usize>,
     /// An emitted attribute name requires an encoding wider than Latin-1.
     non_latin1_names: bool,
     /// The prefix written for each namespace of other applications' attributes, by its URI

@@ -394,12 +394,13 @@ fn past_one_part(bytes: &[u8], allowance: u64) -> bool {
     })
 }
 
-/// The ICC profile of the image TIFF `bytes` are shown as, for which the image decoder gives `decoded`.
-/// The TIFF reader reads that of the first page of a file that is not a BigTIFF. That of a BigTIFF, also
-/// in colors that reader doesn't take, or of a later page, shown when the first is a reduced copy, is
-/// the decoder's.
+/// Returns the ICC profile for the page shown from TIFF `bytes`. For the first page of a classic TIFF,
+/// the TIFF reader supplies the profile. If it cannot read an ICC profile for that page, the result
+/// is `None` even if `decoded` contains a profile. The result is `decoded` for a BigTIFF, a later page,
+/// or a file whose first directory cannot be read.
 pub(super) fn tiff_profile(bytes: &[u8], decoded: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    let first_page = craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
+    let classic = bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
+    let first_page = classic && craft_image_codecs::tiff_default_page(bytes).is_ok_and(|page| page.index == 0);
     if first_page { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { decoded }
 }
 
@@ -484,8 +485,19 @@ pub fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
     if u64::from(w) * u64::from(h) * 4 > max {
         return Err(err(too_large_to_draw(w, h, 4, max)));
     }
+    // The buffer of decoded pixels can be longer than the pixels it holds, which the encoder refuses
+    // by a panic.
+    let padded = img.as_rgba8().and_then(|p| {
+        let len = w as usize * h as usize * 4;
+        p.as_raw().get(..len).filter(|_| p.as_raw().len() > len)
+    });
     let mut png = Vec::new();
-    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    match padded {
+        Some(pixels) => image::ImageEncoder::write_image(encoder, pixels, w, h, image::ExtendedColorType::Rgba8),
+        None => img.write_with_encoder(encoder),
+    }
+    .map_err(err)?;
     stored(png, "image/png", (w, h), None)
 }
 

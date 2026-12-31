@@ -653,7 +653,7 @@ fn html_text(n: &Node) -> String {
     let NodeKind::Text(t) = &n.kind else { return String::new() };
     t.plain_text()
         .replace("\r\n", "\n")
-        .split(['\n', '\r', '\u{2029}'])
+        .split(['\n', '\r', '\u{2028}', '\u{2029}'])
         .map(|l| l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
         .collect::<Vec<_>>()
         .join("<br>")
@@ -998,7 +998,9 @@ impl Parts<'_> {
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
         // `base` is drawn as it is held.
-        let bounds = if whole { Some(self.canvas()) } else { super::read_output_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
+        // The layer is cropped to the pixels it paints, so bounds that hold more are not approximate.
+        let read = || super::without_opened_sizes(|| super::read_output_bounds_as_held(&self.base));
+        let bounds = if whole { Some(self.canvas()) } else { read().and_then(|b| self.pixels(b)) };
         let colors = self.colors();
         let Some(Rect { x0, y0, x1, y1 }) = bounds else { return Record::empty(name, colors) };
         let sub = Rect::new(region.x0 + x0 / s, region.y0 + y0 / s, region.x0 + x1 / s, region.y0 + y1 / s);

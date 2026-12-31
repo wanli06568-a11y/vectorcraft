@@ -2794,6 +2794,27 @@ fn what_a_path_without_an_outline_clips_is_left_out() {
     }
 }
 
+/// The strokes of two rectangles that clip by their overlap are written when they overlap. Apart they clip
+/// to nothing, and their strokes are left out, whether the drawing is cropped or not.
+#[test]
+fn strokes_of_clipping_pieces_apart_are_left_out() {
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    for (second, overlap) in [(20.0, true), (50.0, false)] {
+        let d = doc_with(|d| {
+            let parts =
+                [10.0, second].map(|x| Arc::new(path(d, shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)), Paint::None, blue.clone(), 2.0)));
+            let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+            clip.extras_mut().clip_pieces = true;
+            clip.extras_mut().clip_intersect = true;
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), overlap, "second from {second}, crop={crop}: {:?}", kinds(&out));
+        }
+    }
+}
+
 /// An open clipping path of three points on the region clips a rectangle. With the points on one
 /// line the path encloses no area, and the rectangle is left out without the note about clipping
 /// masks, whether the drawing is cropped or not. With a bend it is written.
@@ -3172,7 +3193,9 @@ fn rejected_symbol_keeps_the_budget_for_a_later_fitting_symbol() {
 #[test]
 fn export_bytes_match_shared_writer_goldens() {
     use std::path::PathBuf;
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    // The crate's folder where the test runs, which a test archive can take to another machine.
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let dir = PathBuf::from(krate).join("tests/data");
     let cases: [(&str, DxfVersion, Document); 2] =
         [("shapes_r12.dxf", DxfVersion::R12, shapes_doc()), ("shapes_r2018.dxf", DxfVersion::R2018, shapes_doc())];
     for (name, version, doc) in cases {

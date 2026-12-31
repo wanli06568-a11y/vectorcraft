@@ -406,6 +406,100 @@ fn picked_mesh_points_take_the_fill_opacity_and_drag_together() {
     assert_eq!((0..9).map(|i| point(&s, i)).collect::<Vec<_>>(), before);
 }
 
+/// Sample Color into a gradient stop refuses a list of mesh points, which have no stops, and changes nothing. An
+/// empty list names none.
+#[test]
+fn a_sampled_gradient_stop_takes_no_mesh_points() {
+    let mut s = session();
+    let m = rect(&mut s, json!("#ff0000"));
+    s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+    let id = rect(&mut s, json!("#00ff00"));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "gradient": {"kind": "linear"}})).unwrap();
+    let state = |s: &Session| (s.doc().unwrap().doc.node(id).cloned(), mesh_colors(s, m), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    let sample = |points| json!({"color": "#0000ff", "stroke": false, "ids": [id.0], "stop": 0, "meshPoints": points});
+    let refused = s.execute("paint.sampleColor", &sample(json!([{"id": m.0, "points": [1]}]))).unwrap_err().to_string();
+    assert!(refused.contains("meshPoints"), "{refused}");
+    assert_eq!(state(&s), before);
+    s.execute("paint.sampleColor", &sample(json!([]))).unwrap();
+    let (now, colors, steps) = state(&s);
+    assert_ne!(now, before.0);
+    assert_eq!((colors, steps), (before.1, before.2 + 1));
+}
+
+/// The journal's step for a color or an opacity on mesh points names them, so it changes the same
+/// points when nothing is picked. One for a whole mesh changes the whole mesh when points are
+/// picked, and one played on another object changes that object whole.
+#[test]
+fn a_journaled_paint_of_mesh_points_changes_the_same_points() {
+    let mut s = session();
+    let m = rect(&mut s, json!("#ff0000"));
+    s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+    let pick = json!([{"id": m.0, "index": 1}, {"id": m.0, "index": 4}]);
+    let state = |s: &Session| (mesh_colors(s, m), mesh_opacities(s, m), s.doc().unwrap().doc.node(m).unwrap().opacity);
+    let plain = state(&s);
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "defaultsOnly": true})).unwrap();
+    let steps = [
+        ("paint.setFill", json!({"color": "#0000ff", "opacity": 40})),
+        ("paint.lastColor", json!({"stroke": false})),
+        ("paint.sampleColor", json!({"color": "#0000ff", "stroke": false})),
+        ("transparency.set", json!({"opacity": 40})),
+    ];
+    for (command, params) in &steps {
+        for (points, listed) in [(&pick, json!([{"id": m.0, "points": [1, 4]}])), (&json!([]), json!([]))] {
+            let at = format!("{command} {params} on {points}");
+            s.select_tool("mesh", ViewInfo::default()).unwrap();
+            s.set_tool_option("meshPoints", points);
+            s.execute(command, params).unwrap();
+            let changed = state(&s);
+            let (recorded, step) = s.journal.last().unwrap().clone();
+            assert_eq!((recorded.as_str(), &step["meshPoints"]), (*command, &listed), "{at}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(state(&s), plain, "{at}: undone");
+            // The other points are picked now.
+            s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": 8}]));
+            s.replay(&recorded, &step).unwrap();
+            assert_eq!(state(&s), changed, "{at}: played");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+    let path = rect(&mut s, json!("#ff0000"));
+    let step = json!({"color": "#0000ff", "meshPoints": [{"id": m.0, "points": [1]}]});
+    s.replay("paint.setFill", &step).unwrap();
+    assert_eq!((fill_of(&s, path).to_hex().as_str(), state(&s)), ("#0000ff", plain.clone()));
+    // A played step leaves out a listed object that is no mesh or has no such point, as in another document, and
+    // changes the picked points when none is left.
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": 8}]));
+    for listed in [json!({"id": path.0, "points": [1]}), json!({"id": m.0, "points": [1, 30]})] {
+        s.replay("paint.setFill", &json!({"ids": [path.0, m.0], "color": "#00ff00", "meshPoints": [listed]})).unwrap();
+        let green: Vec<usize> = mesh_colors(&s, m).iter().enumerate().filter(|(_, c)| c.to_hex() == "#00ff00").map(|(i, _)| i).collect();
+        assert_eq!(green, [8], "{listed}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    // An opacity goes to the listed points that are left, and to none of the objects.
+    let listed = json!([{"id": m.0, "points": [1]}, {"id": path.0, "points": [1]}]);
+    s.replay("transparency.set", &json!({"ids": [m.0, path.0], "opacity": 40, "meshPoints": listed})).unwrap();
+    let (_, opacities, opacity) = state(&s);
+    let faded: Vec<usize> = (0..opacities.len()).filter(|i| opacities[*i] != plain.1[*i]).collect();
+    assert_eq!((faded, opacity), (vec![1], plain.2));
+    assert!((opacities[1] - 0.4).abs() < 1e-6, "{}", opacities[1]);
+    assert_eq!(s.doc().unwrap().doc.node(path).unwrap().opacity, 1.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Outside a played step, the list names points of the targets.
+    for (command, params) in [
+        ("paint.setFill", json!({"ids": [path.0], "color": "#0000ff", "meshPoints": [{"id": m.0, "points": [1]}]})),
+        ("paint.setFill", json!({"ids": [m.0], "color": "#0000ff", "meshPoints": [{"id": m.0, "points": [9]}]})),
+        ("paint.setFill", json!({"ids": [m.0], "none": true, "meshPoints": [{"id": m.0, "points": [1]}]})),
+        ("transparency.set", json!({"ids": [m.0, path.0], "opacity": 40, "meshPoints": [{"id": m.0, "points": [1]}]})),
+        ("transparency.set", json!({"ids": [m.0], "blend": "multiply", "meshPoints": [{"id": m.0, "points": [1]}]})),
+    ] {
+        assert!(matches!(s.execute(command, &params), Err(EngineError::BadParams { .. })), "{command} {params}");
+    }
+    assert_eq!(state(&s), plain);
+}
+
 #[test]
 fn blend_moves_a_mesh_to_the_blended_colour() {
     let mut s = session();
