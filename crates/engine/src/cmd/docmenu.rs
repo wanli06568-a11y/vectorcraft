@@ -244,7 +244,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Guide to Layer",
             [],
             None,
-            "{index?, indexes?: [index…] (at most 10,000), layer: id} put ruler guide `index` (or guides `indexes`), else the selected guides, on layer `layer` (a layer or sublayer), as dragging their rows onto that layer's row in the Layers panel does; give `index` or `indexes`, not both, and an index given twice counts once → {count}",
+            "{index?, indexes?: [index…] (at most 10,000), layer: id} put ruler guide `index` (or guides `indexes`), else the selected guides, on layer `layer` (a layer or sublayer), as dragging their rows onto that layer's row in the Layers panel does; give `index` or `indexes`, not both, and an index given twice counts once; one undo step, none when every guide is already on the layer → {count}",
             guides_unlocked,
             guide_set_layer
         ),
@@ -805,6 +805,12 @@ fn clear_guides(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "count": n }))
 }
 
+/// The layer a new ruler guide goes on: where new art goes (refused when no layer is shown and
+/// unlocked), or that group's layer.
+pub(super) fn new_guide_layer(st: &crate::DocState) -> Result<Option<NodeId>> {
+    Ok(st.target_parent()?.and_then(|p| if st.doc.node(p).is_some_and(Node::is_layer) { Some(p) } else { st.doc.layer_containing(p) }))
+}
+
 fn guide_add(s: &mut Session, p: &Value) -> Result<Value> {
     let pos = f64_req(p, "pos", "guide.add")?;
     let vertical = switch_or(p, "vertical", false, "guide.add")?;
@@ -813,8 +819,7 @@ fn guide_add(s: &mut Session, p: &Value) -> Result<Value> {
     let layer = match id_param(p, "layer") {
         Some(l) if st.doc.node(l).is_some_and(Node::is_layer) => Some(l),
         Some(_) => return Err(bad("guide.add", "layer must name a layer or sublayer")),
-        // Where new art goes (refused when no layer is shown and unlocked), or that group's layer.
-        None => st.target_parent()?.and_then(|p| if st.doc.node(p).is_some_and(Node::is_layer) { Some(p) } else { st.doc.layer_containing(p) }),
+        None => new_guide_layer(st)?,
     };
     let id = s.edit("New Guide", |d, _| Ok(d.add_ruler_guide(&Guide { artboard, layer, ..Guide::new(vertical, pos) })))?;
     let i = guide_indexes(&s.doc()?.doc, &[id]).first().copied();
@@ -952,7 +957,8 @@ pub(crate) fn guide_remove(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": gone.len() }))
 }
 
-/// Put ruler guide `index`, else the selected guides, on layer `layer`, in one undo step.
+/// Put ruler guide `index`, guides `indexes`, or the selected guides on layer `layer`.
+/// Record one undo step unless every guide is already on the layer.
 fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "guide.setLayer";
     let d = &s.doc()?.doc;
@@ -978,6 +984,11 @@ fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
     if moving.is_empty() {
         return Err(bad(C, "no guide selected (or give an index)"));
     }
+    let count = json!({ "count": moving.len() });
+    let d = &s.doc()?.doc;
+    if moving.iter().all(|id| d.parent_of(*id) == Some(layer)) {
+        return Ok(count);
+    }
     s.edit("Move Guide to Layer", |d, _| {
         // Each keeps its id (and so its index), at the top of the layer.
         for id in &moving {
@@ -987,7 +998,7 @@ fn guide_set_layer(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    Ok(json!({ "count": moving.len() }))
+    Ok(count)
 }
 
 /// Places a ruler guide by index or moves or copies the selected guides and art.

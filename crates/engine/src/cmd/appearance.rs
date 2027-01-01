@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Effect",
             [],
             None,
-            "{…as effect.apply} same as effect.apply (an alias): {effect: id, params?: {…}, item?: appearance item index|null, ids?, target?, aligned?} → {ids, index, item}",
+            "{…as effect.apply} same as effect.apply (an alias): {effect: id, params?: {…}, puckerBloatAmount?: \"full\" (A Pucker & Bloat always takes its amount in full when applied. It refuses values other than full or null. Action set files write this field.), item?: appearance item index|null, ids?, target?, aligned?} → {ids, index, item}",
             has_doc,
             super::effectcmd::apply
         ),
@@ -1678,7 +1678,7 @@ fn top_row_kind(ap: &Appearance, at: usize) -> Option<bool> {
 /// Clear Appearance on `n`: no fill, no stroke, and the object's Opacity row back to Default. A
 /// group or blend keeps no fill or stroke rows of its own.
 fn clear(n: &mut Node) {
-    n.appearance = if is_group(n) { Appearance::default().into() } else { Appearance::basic(Paint::None, Paint::None, 1.0).into() };
+    n.replace_look(if is_group(n) { Appearance::default() } else { Appearance::basic(Paint::None, Paint::None, 1.0) });
     n.opacity = 1.0;
     n.blend = BlendMode::Normal;
 }
@@ -1730,7 +1730,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
             if to.contents_label().is_none() {
                 ap.contents_index = None;
             }
-            to.appearance = ap.into();
+            to.replace_look(ap);
             (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) =
                 (src.opacity, src.blend, src.isolate, src.knockout, src.knockout_shape);
             super::object::snap_if_aligned_with(to, &mut masks);
@@ -1758,6 +1758,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let ids: Vec<NodeId> = cleared.iter().chain(&targets).chain(&group).copied().collect();
     s.remap_appearance_item(&before, &ids, |_| None);
+    s.note_replaced_looks(&ids);
     Ok(json!({ "source": source.0, "target": target.0 }))
 }
 
@@ -1797,7 +1798,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
                 // keeps the rows it had.
                 let fill =
                     (fill.is_some() || !is_group(n)).then(|| AppearanceItem::Fill(FillLayer::new(fill.map_or(Paint::None, |f| f.paint().clone()))));
-                n.appearance = Appearance { items: fill.into_iter().collect(), ..Default::default() }.into();
+                n.replace_look(Appearance { items: fill.into_iter().collect(), ..Default::default() });
                 if let Some(AppearanceItem::Stroke(mut st)) = stroke {
                     st.effects.clear();
                     st.opacity = 1.0;
@@ -2651,14 +2652,16 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
             st.stroke = super::gradient::fitted_to_labels(&st.stroke);
         }
     };
-    // Only a pick that applies character attributes, a paragraph style or the paints, overprint and stroke options
-    // characters take changes what a kind keeps for its characters.
+    // Only a pick that applies character attributes, a paragraph style or the paints, transparency, overprint and
+    // stroke options characters take changes what a kind keeps for its characters.
     let (f, k) = (attrs.appearance.fill, attrs.appearance.stroke);
     let to_characters = (attrs.character && picked.text.is_some())
         || !label_styles.is_empty()
         || f.color
+        || f.transparency
         || f.overprint
         || k.color
+        || k.transparency
         || k.overprint
         || k.weight
         || k.cap
@@ -2717,6 +2720,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.doc()?.doc.clone();
     // A graph label takes the paints on its characters, which the graph keeps for its kind of label.
     let labels = super::graph::graph_labels_among(&before, &targets);
+    // The targets whose whole stack the pick replaces, effects included.
+    let mut restacked: Vec<NodeId> = Vec::new();
     super::overprint::edit_counted(s, "Eyedropper", |d| {
         let legends = super::textstyles::LegendFills::before(d, &following(&targets));
         let mut masks = TransformedMasks::default();
@@ -2736,7 +2741,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                         let focal = focal.get(id).copied().unwrap_or_default();
                         let label = labels.contains(id).then_some(&styles);
                         picked.follow_paragraphs(n, &attrs_for(id), append, &mut changes, label);
-                        picked.apply(n, &attrs_for(id), append, characters.get(id), focal, label.is_none());
+                        let restacks = picked.apply(n, &attrs_for(id), append, characters.get(id), focal, label.is_none());
+                        restacked.extend(restacks.then_some(*id));
                     }
                 }
                 super::object::snap_if_aligned_with(n, &mut masks);
@@ -2839,6 +2845,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         };
         Ok(count_changed(d, &before, &targets) + usize::from(kept || painted || object || rows || text || lines))
     })?;
+    s.note_replaced_looks(&restacked);
     let after = &s.doc()?.doc;
     // History drops the baseline lookup cache. Batch paths read it without rebuilding that cache.
     let paths = if whole || append { before.index_paths(targets.iter().copied()) } else { Default::default() };
@@ -3181,7 +3188,9 @@ impl Picked {
             // ([`CharStyle::set_glyph_form`]).
             glyph_alternate: st.glyph_alternate.take().filter(|_| keeps_glyph),
             fill: std::mem::take(&mut st.fill),
+            fill_opacity: st.fill_opacity,
             stroke: std::mem::take(&mut st.stroke),
+            stroke_opacity: st.stroke_opacity,
             fill_plate_source: st.fill_plate_source.take(),
             stroke_plate_source: st.stroke_plate_source.take(),
             fill_source_inks: st.fill_source_inks.take(),
@@ -3255,10 +3264,11 @@ impl Picked {
     /// and replaces the stack with the source's own, its Characters row in the same place. Type takes character and
     /// paragraph attributes from type. Type that is the source takes its sampled character's attributes on all of its
     /// characters, and its own rows, effects and transparency stay as they are.
-    fn apply(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, character: Option<&CharStyle>, focal: Focal, type_rows: bool) {
+    /// Returns whether the picked stack, with its effects, replaced the one of `n`.
+    fn apply(&self, n: &mut Node, a: &EyedropperAttrs, append: bool, character: Option<&CharStyle>, focal: Focal, type_rows: bool) -> bool {
         if self.itself == Some(n.id) {
             self.apply_to_itself(n, a, character);
-            return;
+            return false;
         }
         let ap = &a.appearance;
         if ap.transparency {
@@ -3281,7 +3291,7 @@ impl Picked {
             }
             n.appearance.items.extend(above.into_iter().map(|(_, it)| it));
             n.appearance.effects.extend(placed.effects);
-            return;
+            return false;
         }
         let whole = ap.fill == FillAttrs::ALL && ap.stroke == StrokeAttrs::ALL;
         if let NodeKind::Text(t) = &mut n.kind {
@@ -3318,18 +3328,18 @@ impl Picked {
                 super::typecmd::refresh_bounds(t);
             }
             if let Some(look) = look {
-                n.appearance = rebased(&look.stack, look.bounds, n.geometric_bounds()).into();
-                return;
+                n.replace_look(rebased(&look.stack, look.bounds, n.geometric_bounds()));
+                return true;
             }
             if !(own_fill || own_stroke) {
-                return;
+                return false;
             }
             let rows = self.placed(n.geometric_bounds());
             if rows_replaced {
                 // The picked rows all paint below the characters.
                 let mut stack = rows;
                 stack.set_contents_at(stack.items.len());
-                n.appearance = stack.into();
+                n.replace_look(stack);
             } else {
                 let only = AppearanceAttrs {
                     transparency: false,
@@ -3338,7 +3348,7 @@ impl Picked {
                 };
                 focal_attrs(&mut n.appearance, &rows, &only, focal);
             }
-            return;
+            return rows_replaced;
         }
         let mut placed = self.placed(n.geometric_bounds());
         if whole {
@@ -3346,10 +3356,11 @@ impl Picked {
             if n.contents_label().is_none() {
                 placed.contents_index = None;
             }
-            n.appearance = placed.into();
+            n.replace_look(placed);
         } else {
             focal_attrs(&mut n.appearance, &placed, ap, focal);
         }
+        whole
     }
 
     /// Give every character and paragraph of type `n` the attributes `a` of the character of it that was sampled.
@@ -3467,14 +3478,14 @@ fn focal_attrs(to: &mut Appearance, from: &Appearance, a: &AppearanceAttrs, mut 
 }
 
 /// The fill and stroke attributes `a` of `from` onto a type run's characters (their stroke takes
-/// what characters have: paint, weight, cap, join, miter limit, dashes and overprint). Taking a
+/// what characters have: paint, opacity, weight, cap, join, miter limit, dashes and overprint). Taking a
 /// stroke color gives an unpainted stroke no weight. Applying stroke attributes gives a painted
 /// stroke a default weight of 1 pt. Type keeps an explicit zero from its own sampled character.
 fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs, own: bool) {
     let mut ap = st.basic_appearance();
     focal_attrs(&mut ap, from, a, Focal::default());
     let (Some(f), Some(k)) = (ap.fill(), ap.stroke()) else { return };
-    (st.fill, st.overprint_fill) = (f.paint.clone(), f.overprint);
+    (st.fill, st.fill_opacity, st.overprint_fill) = (f.paint.clone(), f.opacity, f.overprint);
     if a.fill.color {
         (st.fill_plate_source, st.fill_source_inks) = (f.plate_source.clone(), f.source_inks.clone());
     }

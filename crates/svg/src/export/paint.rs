@@ -723,13 +723,28 @@ impl<'a> Writer<'a> {
         if let Some(observe) = self.observe_image {
             observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
         }
+        if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
+            self.warn("SVG holds the saved preview of a linked image whose file is missing, unreadable or changed (relink or update it)");
+        }
     }
 
     /// The link the file names for image `im`: its own with [`ImageMode::Link`], or when its pixels
-    /// are missing. `None` when the file holds its pixels.
+    /// are missing. `None` when the file holds its pixels, as it does with [`ImageMode::Link`] for an
+    /// image whose link makes its colors from the file's ([`vectorcraft_doc::LinkedPixels`]).
+    /// A verified file with the same colors can still be linked. SVG Source names every linked file.
     pub(super) fn external_image_link<'i>(&self, im: &'i vectorcraft_doc::ImageObject) -> Option<&'i vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
-        let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
+        let blob = self.doc.image_blob(im);
+        let as_file = || {
+            self.opts.editor_markers
+                || link.pixels == vectorcraft_doc::LinkedPixels::File
+                || (self.verified_image_link.is_some_and(|verified| verified(link))
+                    && link.hash.as_deref().is_some_and(|hash| {
+                        im.key.split(' ').next() == Some(hash)
+                            && blob.is_none_or(|blob| blob.bytes.is_empty() || blob.is_proxy() || blob.content_key() == hash)
+                    }))
+        };
+        let external = blob.is_none_or(|blob| blob.bytes.is_empty()) || (self.opts.images == ImageMode::Link && as_file());
         external.then_some(link)
     }
 
@@ -856,10 +871,12 @@ impl<'a> Writer<'a> {
             ..TileWriter::default()
         }
         .drawn_under(self.outer_xf * m);
-        let (doc, brushes) = (self.doc, &self.brushes);
+        let (doc, brushes, effects) = (self.doc, &self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let placed = (std::ptr::from_ref(def).addr(), m.as_coeffs().map(f64::to_bits));
         self.period_room.borrow_mut().take(placed, ahead, |work| work.reserve(doc, def, count, writer, &mut art))
@@ -1259,7 +1276,7 @@ impl<'a> Writer<'a> {
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
         match self.brushes.stroke(doc, st) {
-            Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, &b, bp, st) },
+            Some(b) => StrokePlan::Brush { art: self.brush_effects.bake(doc, vectorcraft_brush::stroke_pieces(doc, &b, bp, st)) },
             None => self.outline_plan(st, original, bp, rule),
         }
     }
@@ -1795,7 +1812,8 @@ impl<'a> Writer<'a> {
                 let fid = self.fresh_id("filter");
                 // Only a region given against the object's box reads the box.
                 let user_box = if sf.measured() { self.live_filter_box(n, sf) } else { Rect::ZERO };
-                let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
+                let viewer_box = if sf.measured() { self.viewer_box(n, sf) } else { None };
+                let def = sf.written_xml_on(user_box, viewer_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
                     self.open_effect(n, &format!(" filter=\"url(#{fid})\""), fade.take(), mixes);
@@ -1899,6 +1917,14 @@ impl<'a> Writer<'a> {
             opened.push(EffectGroup::isolated());
         }
         (opened, live_filter_written)
+    }
+
+    /// The box of `n` without its strokes in the user space of its live SVG filter `sf`, as an SVG viewer
+    /// measures it.
+    fn viewer_box(&self, n: &Node, sf: &vectorcraft_effects::svg_filter::SvgFilterFx) -> Option<Rect> {
+        let mut shown = without_template_layers(n);
+        shown.transform(sf.to_doc().inverse(), false);
+        shown.geometric_bounds_with(&self.symbol_lookup.unmeasured())
     }
 
     /// The box of `n` in the user space of its live SVG filter `sf`, which a region given against the
@@ -2024,7 +2050,9 @@ impl<'a> Writer<'a> {
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) || (brushed && own_effects) {
             return vectorcraft_render::painted_bounds_with(symbols, n);
         }
-        let own = if brushed { vectorcraft_brush::expand(self.doc, n).and_then(|art| art.visual_bounds_with(symbols)) } else { None };
+        // Writing the art counts its cuts at the stroke limit.
+        let art = if brushed { vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::expand(self.doc, n)) } else { None };
+        let own = art.and_then(|art| art.visual_bounds_with(symbols));
         let with = |b: Option<Rect>, c: &Node| craft_geom::union_opt(b, self.brush_box(symbols, c));
         let held = if let Some(clip) = n.clipping_path() {
             let paint = clip.clip_paint();
